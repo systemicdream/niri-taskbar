@@ -64,6 +64,13 @@ impl WindowSet {
                     tracing::warn!(%self, "unexpected state for WindowFocusChanged event");
                 }
             }
+            Event::WorkspaceActivated { id, focused } => {
+                if let Some(Inner::Ready(state)) = &mut self.0 {
+                    state.activate_workspace(id, focused);
+                } else {
+                    tracing::warn!(%self, "unexpected state for WorkspaceActivated event");
+                }
+            }
             Event::WindowLayoutsChanged { changes } => {
                 if let Some(Inner::Ready(state)) = &mut self.0 {
                     for (window_id, layout) in changes.into_iter() {
@@ -145,6 +152,24 @@ impl Niri {
         self.workspaces = workspaces.into_iter().map(|ws| (ws.id, ws)).collect();
     }
 
+    fn activate_workspace(&mut self, id: u64, focused: bool) {
+        let Some(output) = self.workspaces.get(&id).map(|ws| ws.output.clone()) else {
+            tracing::warn!(id, "got activation for unknown workspace");
+            return;
+        };
+
+        // As in Niri itself, the other workspaces on the same output are no longer active.
+        for ws in self.workspaces.values_mut() {
+            let activated = ws.id == id;
+            if ws.output == output {
+                ws.is_active = activated;
+            }
+            if focused {
+                ws.is_focused = activated;
+            }
+        }
+    }
+
     fn set_focus(&mut self, id: Option<u64>) {
         // We have to manually patch up the window is_focused values.
         for window in self.windows.values_mut() {
@@ -171,7 +196,7 @@ impl Niri {
         self.windows.insert(window.id, window);
     }
 
-    /// Create a snapshot of the current window state, ordered by workspace index.
+    /// Create a snapshot of the windows on active workspaces, ordered by workspace index.
     fn snapshot(&self) -> Snapshot {
         struct WindowWorkspace<'a> {
             window: &'a NiriWindow,
@@ -184,7 +209,10 @@ impl Niri {
             .filter_map(|window| {
                 if let Some(ws_id) = window.workspace_id {
                     if let Some(workspace) = self.workspaces.get(&ws_id) {
-                        return Some(WindowWorkspace { window, workspace });
+                        // Only windows that can currently be seen on an output are shown.
+                        if workspace.is_active {
+                            return Some(WindowWorkspace { window, workspace });
+                        }
                     }
                 }
                 None
@@ -215,7 +243,7 @@ impl Niri {
     }
 }
 
-/// A snapshot of current toplevel windows, ordered by workspace index.
+/// A snapshot of the toplevel windows on active workspaces, ordered by workspace index.
 pub type Snapshot = Vec<Window>;
 
 #[derive(Debug, Clone)]
@@ -235,5 +263,128 @@ impl Deref for Window {
 
     fn deref(&self) -> &Self::Target {
         &self.window
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use niri_ipc::WindowLayout;
+
+    use super::*;
+
+    fn workspace(id: u64, idx: u8, output: &str, is_active: bool) -> Workspace {
+        Workspace {
+            id,
+            idx,
+            name: None,
+            output: Some(output.into()),
+            is_urgent: false,
+            is_active,
+            is_focused: false,
+            active_window_id: None,
+        }
+    }
+
+    fn window(id: u64, workspace_id: u64) -> NiriWindow {
+        NiriWindow {
+            id,
+            title: None,
+            app_id: None,
+            pid: None,
+            workspace_id: Some(workspace_id),
+            is_focused: false,
+            is_floating: false,
+            is_urgent: false,
+            layout: WindowLayout {
+                pos_in_scrolling_layout: Some((1, 1)),
+                tile_size: (0.0, 0.0),
+                window_size: (0, 0),
+                tile_pos_in_workspace_view: None,
+                window_offset_in_tile: (0.0, 0.0),
+            },
+            focus_timestamp: None,
+        }
+    }
+
+    fn shown(snapshot: Option<Snapshot>) -> Vec<(u64, String)> {
+        snapshot
+            .expect("snapshot")
+            .iter()
+            .map(|window| (window.id, window.output().unwrap_or_default().to_string()))
+            .collect()
+    }
+
+    /// Two outputs: A has workspaces 1 (active) and 2, B has workspace 3 (active).
+    ///
+    /// Windows are ordered by workspace index across all outputs.
+    fn window_set() -> WindowSet {
+        let mut set = WindowSet::new();
+        set.with_event(Event::WorkspacesChanged {
+            workspaces: vec![
+                workspace(1, 1, "A", true),
+                workspace(2, 2, "A", false),
+                workspace(3, 1, "B", true),
+            ],
+        });
+        set.with_event(Event::WindowsChanged {
+            windows: vec![window(10, 1), window(20, 2), window(30, 3)],
+        });
+        set
+    }
+
+    #[test]
+    fn only_windows_on_active_workspaces_are_shown() {
+        let mut set = window_set();
+        let snapshot = set.with_event(Event::WindowClosed { id: 999 });
+
+        assert_eq!(shown(snapshot), [(10, "A".into()), (30, "B".into())]);
+    }
+
+    #[test]
+    fn switching_workspaces_changes_the_windows_shown() {
+        let mut set = window_set();
+
+        // Switching workspaces on A replaces its windows, and leaves B alone.
+        let snapshot = set.with_event(Event::WorkspaceActivated {
+            id: 2,
+            focused: true,
+        });
+        assert_eq!(shown(snapshot), [(30, "B".into()), (20, "A".into())]);
+
+        let snapshot = set.with_event(Event::WorkspaceActivated {
+            id: 1,
+            focused: true,
+        });
+        assert_eq!(shown(snapshot), [(10, "A".into()), (30, "B".into())]);
+    }
+
+    #[test]
+    fn new_windows_on_inactive_workspaces_are_hidden_until_shown() {
+        let mut set = window_set();
+
+        let snapshot = set.with_event(Event::WindowOpenedOrChanged {
+            window: window(21, 2),
+        });
+        assert_eq!(shown(snapshot), [(10, "A".into()), (30, "B".into())]);
+
+        let snapshot = set.with_event(Event::WorkspaceActivated {
+            id: 2,
+            focused: false,
+        });
+        assert_eq!(
+            shown(snapshot),
+            [(30, "B".into()), (20, "A".into()), (21, "A".into())]
+        );
+    }
+
+    #[test]
+    fn unknown_workspace_activation_is_ignored() {
+        let mut set = window_set();
+        let snapshot = set.with_event(Event::WorkspaceActivated {
+            id: 999,
+            focused: true,
+        });
+
+        assert_eq!(shown(snapshot), [(10, "A".into()), (30, "B".into())]);
     }
 }

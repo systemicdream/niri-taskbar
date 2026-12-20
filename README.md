@@ -2,9 +2,10 @@
 
 This provides a [Waybar][waybar] taskbar for [Niri][niri].
 
-The main shift from the builtin `wlr/taskbar` module is that windows are always
-ordered by workspace index, then window ID (which essentially means that the
-windows are ordered by creation time, at least as of Waybar 0.12.0).
+The main shift from the builtin `wlr/taskbar` module is that each taskbar only
+shows the windows on the workspace that's currently active on its output, so
+switching workspaces gives you a fresh set of buttons. Windows are ordered by
+their position in the workspace's columns, then window ID.
 
 ![Example screenshot](images/screenshot.png)
 
@@ -100,9 +101,10 @@ windows`. Note that app IDs are case sensitive.
 
 ### Multiple outputs
 
-By default, the taskbar will only show applications running on the same output
-as the taskbar itself. You can enable the `show_all_outputs` option to show all
-applications on all outputs:
+By default, the taskbar will only show applications running on the active
+workspace of the same output as the taskbar itself. You can enable the
+`show_all_outputs` option to show the applications on the active workspaces of
+all outputs:
 
 ```jsonc
 {
