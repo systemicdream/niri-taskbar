@@ -4,7 +4,7 @@ use niri_ipc::Request;
 use crate::error::Error;
 
 use super::{
-    reply, socket,
+    next_event, reply, socket,
     state::{Snapshot, WindowSet},
 };
 
@@ -41,7 +41,7 @@ fn window_stream(tx: Sender<Snapshot>) -> Result<(), Error> {
     loop {
         // There appears to be no EOF state, presumably on the assumption that if Niri goes away it
         // doesn't matter what happens to this process.
-        match next() {
+        match next_event(&mut next) {
             Ok(event) => {
                 if let Some(snapshot) = state.with_event(event) {
                     tx.send_blocking(snapshot)
