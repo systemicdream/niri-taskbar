@@ -101,15 +101,11 @@ impl Instance {
     pub async fn task(&mut self) {
         // We have to build the output filter here, because until the Glib event loop has run the
         // container hasn't been realised, which means we can't figure out which output we're on.
-        let output_filter = Arc::new(Mutex::new(self.build_output_filter().await));
+        let output_filter = Arc::new(Mutex::new(
+            self.build_output_filter(output::Filter::ShowAll).await,
+        ));
 
-        let mut stream = match self.state.event_stream() {
-            Ok(stream) => Box::pin(stream),
-            Err(e) => {
-                tracing::error!(%e, "error starting event stream");
-                return;
-            }
-        };
+        let mut stream = Box::pin(self.state.event_stream());
         while let Some(event) = stream.next().await {
             match event {
                 Event::Notification(notification) => self.process_notification(notification).await,
@@ -117,17 +113,27 @@ impl Instance {
                     self.process_window_snapshot(windows, output_filter.clone())
                         .await
                 }
-                Event::Workspaces(_) => {
-                    // We're just using this as a signal that the outputs may have changed.
-                    let new_filter = self.build_output_filter().await;
+                Event::OutputsChanged => {
+                    let current = output_filter.lock().expect("output filter lock").clone();
+                    let new_filter = self.build_output_filter(current).await;
                     *output_filter.lock().expect("output filter lock") = new_filter;
+
+                    // Apply the new filter now, rather than waiting for the next window event.
+                    if let Some(windows) = self.last_snapshot.take() {
+                        self.process_window_snapshot(windows, output_filter.clone())
+                            .await;
+                    }
                 }
             }
         }
     }
 
-    #[tracing::instrument(level = "DEBUG", skip(self))]
-    async fn build_output_filter(&self) -> output::Filter {
+    /// Figures out which output this bar is on.
+    ///
+    /// If that can't be determined, the current filter is kept: Niri and Gdk can briefly disagree
+    /// while outputs are changing.
+    #[tracing::instrument(level = "DEBUG", skip(self), ret)]
+    async fn build_output_filter(&self, current: output::Filter) -> output::Filter {
         if self.state.config().show_all_outputs() {
             return output::Filter::ShowAll;
         }
@@ -163,11 +169,11 @@ impl Instance {
             Ok(Ok(outputs)) => outputs,
             Ok(Err(e)) => {
                 tracing::warn!(%e, "cannot get Niri outputs");
-                return output::Filter::ShowAll;
+                return current;
             }
             Err(_) => {
                 tracing::error!("error received from gio while waiting for task");
-                return output::Filter::ShowAll;
+                return current;
             }
         };
 
@@ -178,13 +184,13 @@ impl Instance {
 
         let Some(window) = self.container.window() else {
             tracing::warn!("cannot get Gdk window for container");
-            return output::Filter::ShowAll;
+            return current;
         };
 
         let display = window.display();
         let Some(monitor) = display.monitor_at_window(&window) else {
             tracing::warn!(display = ?window.display(), geometry = ?window.geometry(), "cannot get monitor for window");
-            return output::Filter::ShowAll;
+            return current;
         };
 
         for (name, output) in outputs.into_iter() {
@@ -195,7 +201,7 @@ impl Instance {
         }
 
         tracing::warn!(?monitor, "no Niri output matched the Gdk monitor");
-        output::Filter::ShowAll
+        current
     }
 
     #[tracing::instrument(level = "TRACE", skip(self))]

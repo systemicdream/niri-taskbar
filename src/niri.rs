@@ -1,6 +1,6 @@
 use std::{collections::HashMap, io};
 
-use futures::Stream;
+use async_channel::{Receiver, Sender};
 use niri_ipc::{Action, Event, Output, Reply, Request, Workspace, socket::Socket};
 pub use state::{Snapshot, Window};
 pub use window_stream::WindowStream;
@@ -40,26 +40,34 @@ impl Niri {
     }
 
     /// Returns a stream of workspace changes.
-    pub fn workspace_stream(&self) -> Result<impl Stream<Item = Vec<Workspace>> + use<>, Error> {
-        let mut socket = socket()?;
-        let reply = socket.send(Request::EventStream).map_err(Error::NiriIpc)?;
-        reply::typed!(Handled, reply)?;
-
-        let mut next = socket.read_events();
-        Ok(async_stream::stream! {
-            loop {
-                match next_event(&mut next) {
-                    Ok(Event::WorkspacesChanged { workspaces }) => {
-                        yield workspaces;
-                    }
-                    Ok(_) => (),
-                    Err(e) => {
-                        tracing::error!(%e, "Niri IPC error reading from event stream");
-                        break;
-                    }
-                }
+    pub fn workspace_stream(&self) -> Receiver<Vec<Workspace>> {
+        // Reading from the Niri socket blocks, so this needs its own thread.
+        let (tx, rx) = async_channel::unbounded();
+        std::thread::spawn(move || {
+            if let Err(e) = workspace_stream(tx) {
+                tracing::error!(%e, "Niri taskbar workspace stream error");
             }
-        })
+        });
+
+        rx
+    }
+}
+
+fn workspace_stream(tx: Sender<Vec<Workspace>>) -> Result<(), Error> {
+    let mut socket = socket()?;
+    let reply = socket.send(Request::EventStream).map_err(Error::NiriIpc)?;
+    reply::typed!(Handled, reply)?;
+    let mut next = socket.read_events();
+
+    loop {
+        if let Event::WorkspacesChanged { workspaces } =
+            next_event(&mut next).map_err(Error::NiriIpc)?
+        {
+            if tx.send_blocking(workspaces).is_err() {
+                // Nobody is listening any more.
+                return Ok(());
+            }
+        }
     }
 }
 

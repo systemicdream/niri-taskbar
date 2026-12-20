@@ -1,13 +1,12 @@
 use std::sync::Arc;
 
-use async_channel::Sender;
+use async_channel::{Receiver, Sender};
 use futures::{Stream, StreamExt};
 use niri_ipc::Workspace;
-use waybar_cffi::gtk::glib;
+use waybar_cffi::gtk::{gdk, glib};
 
 use crate::{
     config::Config,
-    error::Error,
     icon,
     niri::{Niri, Snapshot, WindowStream},
     notify::{self, EnrichedNotification},
@@ -42,7 +41,7 @@ impl State {
         &self.0.niri
     }
 
-    pub fn event_stream(&self) -> Result<impl Stream<Item = Event> + use<>, Error> {
+    pub fn event_stream(&self) -> impl Stream<Item = Event> + use<> {
         let (tx, rx) = async_channel::unbounded();
 
         if self.config().notifications_enabled() {
@@ -50,22 +49,23 @@ impl State {
         }
 
         glib::spawn_future_local(window_stream(tx.clone(), self.niri().window_stream()));
+        glib::spawn_future_local(workspace_stream(tx.clone(), self.niri().workspace_stream()));
 
-        // We don't want to send a set of workspaces through until after the window stream has
-        // yielded a window snapshot, and it's easier to defer it here than in the calling code.
-        let mut delay = Some((tx, self.niri().workspace_stream()?));
-
-        Ok(async_stream::stream! {
-            while let Ok(event) = rx.recv().await {
-                if let Some((tx, stream)) = delay.take() {
-                    if let &Event::Workspaces(_) = &event {
-                        glib::spawn_future_local(workspace_stream(tx, stream));
-                    }
+        // Niri and Gdk find out about output changes independently, and we need both of them to be
+        // up to date to match outputs, so we have to listen to both.
+        if let Some(screen) = gdk::Screen::default() {
+            screen.connect_monitors_changed(move |_| {
+                if let Err(e) = tx.try_send(Event::OutputsChanged) {
+                    tracing::error!(%e, "error sending monitor change");
                 }
+            });
+        }
 
+        async_stream::stream! {
+            while let Ok(event) = rx.recv().await {
                 yield event;
             }
-        })
+        }
     }
 }
 
@@ -79,7 +79,8 @@ struct Inner {
 pub enum Event {
     Notification(Box<EnrichedNotification>),
     WindowSnapshot(Snapshot),
-    Workspaces(()),
+    /// The outputs may have changed.
+    OutputsChanged,
 }
 
 async fn notify_stream(tx: Sender<Event>) {
@@ -100,10 +101,9 @@ async fn window_stream(tx: Sender<Event>, window_stream: WindowStream) {
     }
 }
 
-async fn workspace_stream(tx: Sender<Event>, workspace_stream: impl Stream<Item = Vec<Workspace>>) {
-    let mut workspace_stream = Box::pin(workspace_stream);
-    while workspace_stream.next().await.is_some() {
-        if let Err(e) = tx.send(Event::Workspaces(())).await {
+async fn workspace_stream(tx: Sender<Event>, workspace_stream: Receiver<Vec<Workspace>>) {
+    while workspace_stream.recv().await.is_ok() {
+        if let Err(e) = tx.send(Event::OutputsChanged).await {
             tracing::error!(%e, "error sending workspaces");
         }
     }
