@@ -14,13 +14,10 @@ pub struct Tile {
 
 /// Works out the Niri actions needed to move the `dragged` window to where its button was dropped.
 ///
-/// `order` is the order of the buttons after the drop, which only differs from Niri's own order by
-/// where the dragged window is. Niri can only move windows in the scrolling layout, and only within
-/// their workspace, so other windows are ignored.
-///
-/// Dropping a window among the windows of another column moves its whole column there, since the
-/// taskbar shows Niri's columns in order. Dropping it elsewhere within its own column moves it up
-/// or down within the column.
+/// `order` is the order of the buttons after the drop. The taskbar shows each Niri column as a
+/// group of buttons, so a drop can move the dragged window's column among the others, move the
+/// window within its column, or both. Niri can only move windows in the scrolling layout, and only
+/// within their workspace, so other windows are ignored.
 ///
 /// The actions apply to the focused window, so the dragged window is focused first.
 pub fn plan(order: &[Tile], dragged: u64) -> Vec<Action> {
@@ -33,56 +30,56 @@ pub fn plan(order: &[Tile], dragged: u64) -> Vec<Action> {
         return Vec::new();
     };
 
-    // The positions within the workspace, as they are now (old) and as the user wants them (new).
+    // The tiled windows on the same workspace, in their new order.
     let new: Vec<(u64, (usize, usize))> = order
         .iter()
         .filter(|t| t.workspace_id == Some(workspace_id))
         .filter_map(|t| t.pos.map(|pos| (t.id, pos)))
         .collect();
-    let mut old = new.clone();
-    old.sort_by_key(|&(_, pos)| pos);
 
-    let index = new.iter().position(|&(id, _)| id == dragged);
-    let old_index = old.iter().position(|&(id, _)| id == dragged);
-    let (Some(index), Some(old_index)) = (index, old_index) else {
-        return Vec::new();
-    };
+    let mut actions = Vec::new();
 
-    // Moving right, the window should end up after the window before it; moving left, before the
-    // window after it.
-    let neighbour = match index.cmp(&old_index) {
-        std::cmp::Ordering::Equal => return Vec::new(),
-        std::cmp::Ordering::Greater => new[index - 1].1,
-        std::cmp::Ordering::Less => new[index + 1].1,
-    };
-
-    let mut actions = vec![Action::FocusWindow { id: dragged }];
-    if neighbour.0 != column {
-        actions.push(Action::MoveColumnToIndex { index: neighbour.0 });
-    } else {
-        // Count the other windows in the column that should be above the dragged window.
-        let above = new[..index]
-            .iter()
-            .filter(|&&(id, pos)| id != dragged && pos.0 == column)
-            .count();
-        let was_above = new
-            .iter()
-            .filter(|&&(id, pos)| id != dragged && pos.0 == column && pos.1 < tile)
-            .count();
-
-        if above > was_above {
-            actions.extend((was_above..above).map(|_| Action::MoveWindowDown {}));
-        } else {
-            actions.extend((above..was_above).map(|_| Action::MoveWindowUp {}));
+    // Where the dragged window's column now is among the columns, counting from 1.
+    let mut columns: Vec<usize> = Vec::new();
+    for &(_, (c, _)) in &new {
+        if !columns.contains(&c) {
+            columns.push(c);
+        }
+    }
+    if let Some(index) = columns.iter().position(|&c| c == column).map(|i| i + 1) {
+        if index != column {
+            actions.push(Action::MoveColumnToIndex { index });
         }
     }
 
+    // How many of the other windows in the column should be above the dragged window, and how
+    // many were.
+    let mates = || {
+        new.iter()
+            .filter(move |&&(id, (c, _))| id != dragged && c == column)
+    };
+    let position = new.iter().position(|&(id, _)| id == dragged).unwrap_or(0);
+    let above = mates()
+        .filter(|&&(id, _)| new[..position].iter().any(|&(before, _)| before == id))
+        .count();
+    let was_above = mates().filter(|&&(_, (_, t))| t < tile).count();
+    if above > was_above {
+        actions.extend((was_above..above).map(|_| Action::MoveWindowDown {}));
+    } else {
+        actions.extend((above..was_above).map(|_| Action::MoveWindowUp {}));
+    }
+
+    if !actions.is_empty() {
+        actions.insert(0, Action::FocusWindow { id: dragged });
+    }
     actions
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The taskbar keeps each column's buttons together, so the orders used here do too.
 
     const WS: Option<u64> = Some(1);
 
@@ -176,8 +173,21 @@ mod tests {
     fn moving_a_stacked_window_moves_its_column() {
         let layout = stacked();
         assert_eq!(
-            debug(plan(&order(&[1, 3, 2], &layout), 2)),
+            debug(plan(&order(&[3, 1, 2], &layout), 2)),
             ["FocusWindow { id: 2 }", "MoveColumnToIndex { index: 2 }"]
+        );
+    }
+
+    #[test]
+    fn moving_a_column_and_reordering_it_at_once() {
+        let layout = stacked();
+        assert_eq!(
+            debug(plan(&order(&[3, 2, 1], &layout), 2)),
+            [
+                "FocusWindow { id: 2 }",
+                "MoveColumnToIndex { index: 2 }",
+                "MoveWindowUp"
+            ]
         );
     }
 

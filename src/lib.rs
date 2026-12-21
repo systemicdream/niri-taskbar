@@ -90,6 +90,8 @@ async fn init(info: &waybar_cffi::InitInfo, state: State) -> Result<(), Error> {
 
 struct Instance {
     buttons: BTreeMap<u64, Button>,
+    /// The boxes that stack the buttons of each column.
+    columns: BTreeMap<ColumnKey, gtk::Box>,
     container: gtk::Box,
     last_snapshot: Option<Snapshot>,
     state: State,
@@ -99,6 +101,7 @@ impl Instance {
     pub fn new(state: State, container: gtk::Box) -> Self {
         Self {
             buttons: Default::default(),
+            columns: Default::default(),
             container,
             last_snapshot: None,
             state,
@@ -382,44 +385,88 @@ impl Instance {
             return;
         }
 
-        // We need to track which, if any, windows are no longer present.
+        // We need to track which, if any, windows and columns are no longer present.
         let mut omitted = self.buttons.keys().copied().collect::<BTreeSet<_>>();
+        let mut omitted_columns = self.columns.keys().copied().collect::<BTreeSet<_>>();
 
-        for window in windows.iter().filter(|window| {
-            filter
-                .lock()
-                .expect("output filter lock")
-                .should_show(window.output().unwrap_or_default())
-        }) {
+        let shown: Vec<&Window> = windows
+            .iter()
+            .filter(|window| {
+                filter
+                    .lock()
+                    .expect("output filter lock")
+                    .should_show(window.output().unwrap_or_default())
+            })
+            .collect();
+        let mut rows = BTreeMap::<ColumnKey, usize>::new();
+        for window in &shown {
+            *rows.entry(ColumnKey::of(window)).or_default() += 1;
+        }
+
+        for window in shown {
+            // Each column gets a box that stacks its windows' buttons from top to bottom, like
+            // the windows themselves.
+            let key = ColumnKey::of(window);
+            omitted_columns.remove(&key);
+            let column = self
+                .columns
+                .entry(key)
+                .or_insert_with(|| {
+                    let column = gtk::Box::new(Orientation::Vertical, 0);
+                    column.set_homogeneous(true);
+                    column.style_context().add_class("column");
+                    self.container.add(&column);
+                    column
+                })
+                .clone();
+
             let button = match self.buttons.entry(window.id) {
                 Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    let button = Button::new(&self.state, window);
-
-                    // Implicitly adding the button widget to the box as we create it simplifies
-                    // reordering, since it means we can just do it as we go.
-                    self.container.add(button.widget());
-                    entry.insert(button)
-                }
+                Entry::Vacant(entry) => entry.insert(Button::new(&self.state, window)),
             };
 
+            // Windows move between columns, so the button may be in another column's box.
+            let widget = button.widget().upcast_ref::<gtk::Widget>();
+            if widget.parent().as_ref() != Some(column.upcast_ref()) {
+                if let Some(parent) = widget
+                    .parent()
+                    .and_then(|parent| parent.downcast::<gtk::Container>().ok())
+                {
+                    parent.remove(widget);
+                }
+                column.add(widget);
+            }
+
             // Update the window properties.
+            button.set_rows(rows.get(&key).copied().unwrap_or(1));
             button.set_focus(window.is_focused);
             button.set_title(window.title.as_deref());
 
             // Ensure we don't remove this button from the container.
             omitted.remove(&window.id);
 
-            // Since we get the windows in order in the snapshot, we can just
-            // push this to the back and then let other widgets push in front as
-            // we iterate.
-            self.container.reorder_child(button.widget(), -1);
+            // Since we get the windows in order in the snapshot, with each column's windows
+            // together, we can just push this to the back and then let other widgets push in
+            // front as we iterate.
+            self.container.reorder_child(&column, -1);
+            column.reorder_child(widget, -1);
         }
 
-        // Remove any windows that no longer exist.
+        // Remove any windows and columns that no longer exist.
         for id in omitted.into_iter() {
             if let Some(button) = self.buttons.remove(&id) {
-                self.container.remove(button.widget());
+                if let Some(parent) = button
+                    .widget()
+                    .parent()
+                    .and_then(|parent| parent.downcast::<gtk::Container>().ok())
+                {
+                    parent.remove(button.widget());
+                }
+            }
+        }
+        for key in omitted_columns.into_iter() {
+            if let Some(column) = self.columns.remove(&key) {
+                self.container.remove(&column);
             }
         }
 
@@ -441,9 +488,11 @@ impl Instance {
                     .container
                     .children()
                     .iter()
+                    .filter_map(|column| column.downcast_ref::<gtk::Container>())
+                    .flat_map(|column| column.children())
                     .filter_map(|child| {
                         let (id, _) = self.buttons.iter().find(|(_, button)| {
-                            button.widget().upcast_ref::<gtk::Widget>() == child
+                            button.widget().upcast_ref::<gtk::Widget>() == &child
                         })?;
                         let window = windows.iter().find(|window| window.id == *id)?;
                         Some(reorder::Tile {
@@ -483,6 +532,27 @@ impl Instance {
             } else {
                 self.process_window_snapshot(windows, filter).await;
             }
+        }
+    }
+}
+
+/// Identifies the taskbar column a window's button goes in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ColumnKey {
+    /// A column in a workspace's scrolling layout.
+    Tiled { workspace_id: u64, column: usize },
+    /// Anything else, such as a floating window, gets a column to itself.
+    Own(u64),
+}
+
+impl ColumnKey {
+    fn of(window: &Window) -> Self {
+        match (window.workspace_id, window.layout.pos_in_scrolling_layout) {
+            (Some(workspace_id), Some((column, _))) => Self::Tiled {
+                workspace_id,
+                column,
+            },
+            _ => Self::Own(window.id),
         }
     }
 }

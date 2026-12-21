@@ -99,11 +99,25 @@ added.
 The easiest way to get the app ID for a window is to ask Niri with `niri msg
 windows`. Note that app IDs are case sensitive.
 
+### Columns
+
+Windows that share a column in Niri share a slot on the taskbar, with their
+buttons stacked in the same order as the windows: two windows split the slot in
+half, three into thirds, and so on. Each part is a button for its own window.
+Each slot is a box with the `column` class, and buttons that share a slot have
+the `stacked` class, if you want to style them:
+
+```css
+.niri-taskbar .column {
+  margin: 0 2px;
+}
+```
+
 ### Rearranging windows
 
-Drag a button along the taskbar to move its window in Niri. Dropping it among
-the buttons of another column moves the window's whole column there, while
-dragging it within its own column moves it up or down in that column. The
+Drag a button along the taskbar to move its window in Niri. Dragging it
+sideways moves the window's whole column, while dragging it up or down moves the
+window within its column. The
 dragged window is focused, since that's the window Niri's move actions apply to.
 Floating windows can't be moved this way.
 

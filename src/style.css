@@ -2,6 +2,14 @@ button {
   background: transparent;
   margin: 0;
   padding: 2px 4px;
+  /* Buttons are sized by their icons, which are sized to fit the bar. */
+  min-height: 0;
+}
+
+/* Buttons that share a column split the bar's height between them. */
+button.stacked {
+  padding-top: 0;
+  padding-bottom: 0;
 }
 
 button.focused {

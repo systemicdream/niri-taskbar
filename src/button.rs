@@ -24,6 +24,8 @@ pub struct Button {
     app_id: Option<String>,
     button: gtk::Button,
     drag: Rc<Drag>,
+    /// How many buttons share this button's column.
+    rows: Cell<usize>,
     state: State,
 }
 
@@ -51,6 +53,7 @@ struct Ghost {
     button: gtk::Button,
     overlay: gtk::Overlay,
     width: i32,
+    height: i32,
 }
 
 impl Ghost {
@@ -61,6 +64,7 @@ impl Ghost {
             .ok()?;
         let (left, top) = button.translate_coordinates(&overlay, 0, 0)?;
         let width = button.allocated_width();
+        let height = button.allocated_height();
 
         let ghost = gtk::Button::new();
         ghost.set_always_show_image(true);
@@ -87,10 +91,9 @@ impl Ghost {
             ghost.set_image(Some(&copy));
         }
 
-        ghost.set_size_request(width, button.allocated_height());
+        ghost.set_size_request(width, height);
         ghost.set_halign(gtk::Align::Start);
         ghost.set_valign(gtk::Align::Start);
-        ghost.set_margin_top(top.max(0));
 
         overlay.add_overlay(&ghost);
         overlay.set_overlay_pass_through(&ghost, true);
@@ -101,15 +104,19 @@ impl Ghost {
             button: ghost,
             overlay,
             width,
+            height,
         };
-        ghost.move_to(left);
+        ghost.move_to(left, top);
         Some(ghost)
     }
 
-    /// Moves the ghost so its left edge is at `x` in the overlay, keeping it within the taskbar.
-    fn move_to(&self, x: i32) {
+    /// Moves the ghost so its top left corner is at (`x`, `y`) in the overlay, keeping it within
+    /// the taskbar.
+    fn move_to(&self, x: i32, y: i32) {
         let x = x.clamp(0, (self.overlay.allocated_width() - self.width).max(0));
+        let y = y.clamp(0, (self.overlay.allocated_height() - self.height).max(0));
         self.button.set_margin_start(x);
+        self.button.set_margin_top(y);
     }
 
     fn remove(self, button: &gtk::Button) {
@@ -175,6 +182,7 @@ impl Button {
             app_id,
             button,
             drag: Rc::default(),
+            rows: Cell::new(1),
             state,
         };
 
@@ -229,6 +237,24 @@ impl Button {
     #[tracing::instrument(level = "TRACE")]
     pub fn set_urgent(&self) {
         self.button.style_context().add_class("urgent");
+    }
+
+    /// Sets how many buttons share this button's column.
+    pub fn set_rows(&self, rows: usize) {
+        if self.rows.replace(rows) != rows {
+            let context = self.button.style_context();
+            if rows > 1 {
+                context.add_class("stacked");
+            } else {
+                context.remove_class("stacked");
+            }
+
+            // The icon is sized to fit the button, but the button can't shrink below the icon's
+            // current size, so the old icon would make the column (and the bar) grow to fit all
+            // the buttons at their old size. Without an icon, the button is sized from the bar,
+            // and the icon is reloaded to fit that.
+            self.button.set_image(None::<&gtk::Widget>);
+        }
     }
 
     /// Returns whether this button is currently being dragged.
@@ -305,34 +331,52 @@ impl Button {
 
                 // Keep the point the button was grabbed at under the pointer.
                 let (x, y) = event.position();
-                let Some((x, _)) = button.translate_coordinates(&ghost.overlay, x as i32, y as i32)
+                let Some((x, y)) = button.translate_coordinates(&ghost.overlay, x as i32, y as i32)
                 else {
                     return Propagation::Stop;
                 };
-                let left = x - start_x as i32;
-                ghost.move_to(left);
+                let (left, top) = (x - start_x as i32, y - start_y as i32);
+                ghost.move_to(left, top);
 
                 // Move the real (invisible) button to the slot the ghost is over, so the other
-                // buttons make room for it. This uses where the ghost would be if it could leave
-                // the taskbar: it stops level with the end buttons, and dragging further should
-                // still count as passing them.
-                if let Some(container) = button
+                // buttons make room for it: sideways, its whole column moves among the columns,
+                // and up or down, it moves within its column. This uses where the ghost would be
+                // if it could leave the taskbar: it stops level with the end buttons, and dragging
+                // further should still count as passing them.
+                let (centre_x, centre_y) = (left + ghost.width / 2, top + ghost.height / 2);
+                let column = button
                     .parent()
-                    .and_then(|parent| parent.downcast::<gtk::Box>().ok())
-                {
-                    let centre = left + ghost.width / 2;
+                    .and_then(|parent| parent.downcast::<gtk::Box>().ok());
+                let container = column
+                    .as_ref()
+                    .and_then(|column| column.parent())
+                    .and_then(|parent| parent.downcast::<gtk::Box>().ok());
+                if let (Some(column), Some(container)) = (column, container) {
                     let index = container
                         .children()
                         .iter()
-                        .filter(|child| *child != button.upcast_ref::<gtk::Widget>())
+                        .filter(|child| *child != column.upcast_ref::<gtk::Widget>())
                         .filter(|child| {
                             let width = child.allocated_width();
                             child
                                 .translate_coordinates(&ghost.overlay, width / 2, 0)
-                                .is_some_and(|(x, _)| x < centre)
+                                .is_some_and(|(x, _)| x < centre_x)
                         })
                         .count();
-                    container.reorder_child(button, index as i32);
+                    container.reorder_child(&column, index as i32);
+
+                    let index = column
+                        .children()
+                        .iter()
+                        .filter(|child| *child != button.upcast_ref::<gtk::Widget>())
+                        .filter(|child| {
+                            let height = child.allocated_height();
+                            child
+                                .translate_coordinates(&ghost.overlay, 0, height / 2)
+                                .is_some_and(|(_, y)| y < centre_y)
+                        })
+                        .count();
+                    column.reorder_child(button, index as i32);
                 }
 
                 Propagation::Stop
