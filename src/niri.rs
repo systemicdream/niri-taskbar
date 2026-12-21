@@ -28,6 +28,17 @@ impl Niri {
         reply::typed!(Handled, reply)
     }
 
+    /// Performs the given actions in order, stopping at the first error.
+    #[tracing::instrument(level = "DEBUG", err)]
+    pub fn perform(&self, actions: Vec<Action>) -> Result<(), Error> {
+        for action in actions {
+            let reply = request(Request::Action(action))?;
+            reply::typed!(Handled, reply)?;
+        }
+
+        Ok(())
+    }
+
     /// Returns the current outputs.
     pub fn outputs(&self) -> Result<HashMap<String, Output>, Error> {
         let reply = request(Request::Outputs)?;

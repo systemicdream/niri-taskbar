@@ -1,19 +1,41 @@
-use std::{cell::RefCell, fmt::Debug, path::PathBuf};
+use std::{
+    cell::{Cell, RefCell},
+    fmt::Debug,
+    path::PathBuf,
+    rc::Rc,
+};
 
 use waybar_cffi::gtk::{
     self as gtk, Border, CssProvider, IconLookupFlags, IconSize, IconTheme, ReliefStyle,
     StateFlags,
+    gdk::{EventButton, EventMask},
     gdk_pixbuf::Pixbuf,
-    prelude::{ButtonExt, CssProviderExt, GdkPixbufExt, IconThemeExt, StyleContextExt, WidgetExt},
+    glib::{self, Propagation},
+    prelude::{
+        BoxExt, ButtonExt, Cast, ContainerExt, CssProviderExt, GdkPixbufExt, IconThemeExt,
+        StyleContextExt, WidgetExt, WidgetExtManual,
+    },
 };
 
-use crate::state::State;
+use crate::state::{Event, State};
 
 /// A taskbar button.
 pub struct Button {
     app_id: Option<String>,
     button: gtk::Button,
+    drag: Rc<Drag>,
     state: State,
+}
+
+/// The state of a drag of a button.
+#[derive(Debug, Default)]
+struct Drag {
+    /// Where the primary button was pressed, relative to the button.
+    start: Cell<Option<(f64, f64)>>,
+    /// Whether the pointer has moved far enough for this to be a drag.
+    active: Cell<bool>,
+    /// Set briefly after a drag, so that releasing the button doesn't also count as a click.
+    suppress_click: Cell<bool>,
 }
 
 impl Debug for Button {
@@ -72,11 +94,13 @@ impl Button {
         let button = Self {
             app_id,
             button,
+            drag: Rc::default(),
             state,
         };
 
         // Set up our event handlers. It's easier to do this with self already available.
         button.connect_click_handler(window.id);
+        button.connect_drag_handlers(window.id);
         button.connect_size_allocate(icon_path);
 
         button
@@ -127,6 +151,11 @@ impl Button {
         self.button.style_context().add_class("urgent");
     }
 
+    /// Returns whether this button is currently being dragged.
+    pub fn is_dragging(&self) -> bool {
+        self.drag.active.get()
+    }
+
     /// Returns the actual [`gtk::Button`] widget.
     pub fn widget(&self) -> &gtk::Button {
         &self.button
@@ -135,10 +164,119 @@ impl Button {
     fn connect_click_handler(&self, window_id: u64) {
         let state = self.state.clone();
 
+        let drag = self.drag.clone();
+
         self.button.connect_clicked(move |_| {
+            if drag.suppress_click.get() {
+                return;
+            }
+
             if let Err(e) = state.niri().activate_window(window_id) {
                 tracing::warn!(%e, id = window_id, "error trying to activate window");
             }
+        });
+    }
+
+    /// Lets the button be dragged along the taskbar to move its window.
+    ///
+    /// While the button is dragged, it's moved within the taskbar to follow the pointer; when it's
+    /// dropped, [`Event::WindowDropped`] is sent so the window can be moved to match.
+    fn connect_drag_handlers(&self, window_id: u64) {
+        // Without this, the button only gets motion events when the pointer enters or leaves it.
+        self.button.add_events(EventMask::BUTTON_MOTION_MASK);
+
+        let drag = self.drag.clone();
+        self.button.connect_button_press_event(move |_, event| {
+            if event.button() == 1 {
+                drag.start.set(Some(event.position()));
+            }
+            Propagation::Proceed
+        });
+
+        let drag = self.drag.clone();
+        self.button
+            .connect_motion_notify_event(move |button, event| {
+                let Some((start_x, start_y)) = drag.start.get() else {
+                    return Propagation::Proceed;
+                };
+
+                if !drag.active.get() {
+                    // The button hasn't moved yet, so this is relative to the same place as the
+                    // press.
+                    let (x, y) = event.position();
+                    if !button.drag_check_threshold(
+                        start_x as i32,
+                        start_y as i32,
+                        x as i32,
+                        y as i32,
+                    ) {
+                        return Propagation::Proceed;
+                    }
+
+                    tracing::debug!(window_id, "drag started");
+                    drag.active.set(true);
+                    button.style_context().add_class("dragging");
+                }
+
+                let Some(container) = button
+                    .parent()
+                    .and_then(|parent| parent.downcast::<gtk::Box>().ok())
+                else {
+                    return Propagation::Proceed;
+                };
+
+                // Put the button in front of the first button whose centre is right of the pointer.
+                // Siblings share the container's coordinate space, so we compare in that.
+                let (x, y) = event.position();
+                if let Some((x, _)) = button.translate_coordinates(&container, x as i32, y as i32) {
+                    let x = x + container.allocation().x();
+                    let index = container
+                        .children()
+                        .iter()
+                        .filter(|child| *child != button.upcast_ref::<gtk::Widget>())
+                        .filter(|child| {
+                            let allocation = child.allocation();
+                            allocation.x() + allocation.width() / 2 < x
+                        })
+                        .count();
+                    container.reorder_child(button, index as i32);
+                }
+
+                Propagation::Stop
+            });
+
+        let drag = self.drag.clone();
+        let state = self.state.clone();
+        let finish = move |button: &gtk::Button| {
+            drag.start.set(None);
+            if drag.active.replace(false) {
+                button.style_context().remove_class("dragging");
+
+                // Releasing the button will also emit a click straight after this, which we
+                // don't want.
+                drag.suppress_click.set(true);
+                let drag = drag.clone();
+                glib::idle_add_local_once(move || drag.suppress_click.set(false));
+
+                state.send_event(Event::WindowDropped(window_id));
+            }
+        };
+
+        let release = finish.clone();
+        self.button
+            .connect_button_release_event(move |button, event: &EventButton| {
+                if event.button() == 1 {
+                    release(button);
+                }
+                Propagation::Proceed
+            });
+
+        // If something else takes the pointer mid-drag, we won't get a release.
+        self.button.connect_grab_broken_event(move |widget, _| {
+            if let Some(button) = widget.downcast_ref::<gtk::Button>() {
+                finish(button);
+            }
+            Propagation::Proceed
         });
     }
 

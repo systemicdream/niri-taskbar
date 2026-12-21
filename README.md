@@ -99,6 +99,23 @@ added.
 The easiest way to get the app ID for a window is to ask Niri with `niri msg
 windows`. Note that app IDs are case sensitive.
 
+### Rearranging windows
+
+Drag a button along the taskbar to move its window in Niri. Dropping it among
+the buttons of another column moves the window's whole column there, while
+dragging it within its own column moves it up or down in that column. The
+dragged window is focused, since that's the window Niri's move actions apply to.
+Floating windows can't be moved this way.
+
+While a button is being dragged, it has the `dragging` class, so it can be
+styled like the others:
+
+```css
+.niri-taskbar button.dragging {
+  opacity: 0.6;
+}
+```
+
 ### Multiple outputs
 
 By default, the taskbar will only show applications running on the active

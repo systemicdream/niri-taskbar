@@ -15,3 +15,7 @@ button.urgent {
 button:hover {
   background: rgba(255, 255, 255, 0.8);
 }
+
+button.dragging {
+  background: rgba(255, 255, 255, 0.5);
+}

@@ -23,6 +23,7 @@ impl State {
             config,
             icon_cache: icon::Cache::default(),
             niri: Niri::new(),
+            ui: async_channel::unbounded(),
         }))
     }
 
@@ -41,8 +42,17 @@ impl State {
         &self.0.niri
     }
 
+    /// Sends an event from the taskbar's own UI to the event stream.
+    pub fn send_event(&self, event: Event) {
+        if let Err(e) = self.0.ui.0.try_send(event) {
+            tracing::error!(%e, "error sending UI event");
+        }
+    }
+
     pub fn event_stream(&self) -> impl Stream<Item = Event> + use<> {
         let (tx, rx) = async_channel::unbounded();
+
+        glib::spawn_future_local(ui_stream(tx.clone(), self.0.ui.1.clone()));
 
         if self.config().notifications_enabled() {
             glib::spawn_future_local(notify_stream(tx.clone()));
@@ -74,6 +84,7 @@ struct Inner {
     config: Config,
     icon_cache: icon::Cache,
     niri: Niri,
+    ui: (Sender<Event>, Receiver<Event>),
 }
 
 pub enum Event {
@@ -81,6 +92,16 @@ pub enum Event {
     WindowSnapshot(Snapshot),
     /// The outputs may have changed.
     OutputsChanged,
+    /// The button for the window with this ID was dragged somewhere new.
+    WindowDropped(u64),
+}
+
+async fn ui_stream(tx: Sender<Event>, ui: Receiver<Event>) {
+    while let Ok(event) = ui.recv().await {
+        if tx.send(event).await.is_err() {
+            break;
+        }
+    }
 }
 
 async fn notify_stream(tx: Sender<Event>) {

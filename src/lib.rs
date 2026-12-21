@@ -18,6 +18,7 @@ use waybar_cffi::{
     gtk::{
         self, Orientation, gio,
         glib::MainContext,
+        prelude::Cast,
         traits::{BoxExt, ContainerExt, StyleContextExt, WidgetExt},
     },
     waybar_module,
@@ -31,6 +32,7 @@ mod niri;
 mod notify;
 mod output;
 mod process;
+mod reorder;
 mod state;
 
 static TRACING: LazyLock<()> = LazyLock::new(|| {
@@ -113,6 +115,7 @@ impl Instance {
                     self.process_window_snapshot(windows, output_filter.clone())
                         .await
                 }
+                Event::WindowDropped(id) => self.process_drop(id, output_filter.clone()).await,
                 Event::OutputsChanged => {
                     let current = output_filter.lock().expect("output filter lock").clone();
                     let new_filter = self.build_output_filter(current).await;
@@ -367,6 +370,13 @@ impl Instance {
         windows: Snapshot,
         filter: Arc<Mutex<output::Filter>>,
     ) {
+        // Reordering the buttons now would yank the dragged button away from the pointer, so
+        // hold on to the snapshot until the drop.
+        if self.buttons.values().any(Button::is_dragging) {
+            self.last_snapshot = Some(windows);
+            return;
+        }
+
         // We need to track which, if any, windows are no longer present.
         let mut omitted = self.buttons.keys().copied().collect::<BTreeSet<_>>();
 
@@ -413,6 +423,62 @@ impl Instance {
 
         // Update the last snapshot.
         self.last_snapshot = Some(windows);
+    }
+}
+
+impl Instance {
+    /// Moves a window in Niri to match where its button was dropped.
+    #[tracing::instrument(level = "DEBUG", skip(self, filter))]
+    async fn process_drop(&mut self, id: u64, filter: Arc<Mutex<output::Filter>>) {
+        let actions = match &self.last_snapshot {
+            Some(windows) => {
+                let order: Vec<reorder::Tile> = self
+                    .container
+                    .children()
+                    .iter()
+                    .filter_map(|child| {
+                        let (id, _) = self.buttons.iter().find(|(_, button)| {
+                            button.widget().upcast_ref::<gtk::Widget>() == child
+                        })?;
+                        let window = windows.iter().find(|window| window.id == *id)?;
+                        Some(reorder::Tile {
+                            id: *id,
+                            workspace_id: window.workspace_id,
+                            pos: window.layout.pos_in_scrolling_layout,
+                        })
+                    })
+                    .collect();
+                reorder::plan(&order, id)
+            }
+            None => Vec::new(),
+        };
+
+        let moved = if actions.is_empty() {
+            false
+        } else {
+            let niri = *self.state.niri();
+            match gio::spawn_blocking(move || niri.perform(actions)).await {
+                Ok(Ok(())) => true,
+                Ok(Err(e)) => {
+                    tracing::warn!(%e, id, "error moving window");
+                    false
+                }
+                Err(_) => {
+                    tracing::error!("error received from gio while waiting for task");
+                    false
+                }
+            }
+        };
+
+        // Niri will send us the new layout if the window moved. Otherwise, or if anything
+        // arrived during the drag, put the buttons back the way Niri has them.
+        if let Some(windows) = self.last_snapshot.take() {
+            if moved {
+                self.last_snapshot = Some(windows);
+            } else {
+                self.process_window_snapshot(windows, filter).await;
+            }
+        }
     }
 }
 
