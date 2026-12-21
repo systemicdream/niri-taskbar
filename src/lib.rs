@@ -74,7 +74,12 @@ async fn init(info: &waybar_cffi::InitInfo, state: State) -> Result<(), Error> {
     let root = info.get_root_widget();
     let container = gtk::Box::new(Orientation::Horizontal, 0);
     container.style_context().add_class("niri-taskbar");
-    root.add(&container);
+
+    // The overlay lets a dragged button float above the others.
+    let overlay = gtk::Overlay::new();
+    overlay.add(&container);
+    overlay.show();
+    root.add(&overlay);
 
     // We need to spawn a task to receive the window snapshots and update the container.
     let context = MainContext::default();

@@ -13,7 +13,7 @@ use waybar_cffi::gtk::{
     glib::{self, Propagation},
     prelude::{
         BoxExt, ButtonExt, Cast, ContainerExt, CssProviderExt, GdkPixbufExt, IconThemeExt,
-        StyleContextExt, WidgetExt, WidgetExtManual,
+        ImageExt, OverlayExt, StaticType, StyleContextExt, WidgetExt, WidgetExtManual,
     },
 };
 
@@ -36,6 +36,86 @@ struct Drag {
     active: Cell<bool>,
     /// Set briefly after a drag, so that releasing the button doesn't also count as a click.
     suppress_click: Cell<bool>,
+    /// The copy of the button that follows the pointer during a drag.
+    ghost: RefCell<Option<Ghost>>,
+}
+
+/// A copy of a dragged button that follows the pointer.
+///
+/// The real button can't follow the pointer itself: it has to stay in the taskbar's box, which
+/// lays its children out side by side, and moving it to another container would lose the pointer
+/// grab that the drag relies on. Instead, the real button is hidden in place, leaving a gap where
+/// the window will go, and this copy floats above the taskbar in an overlay.
+#[derive(Debug)]
+struct Ghost {
+    button: gtk::Button,
+    overlay: gtk::Overlay,
+    width: i32,
+}
+
+impl Ghost {
+    fn new(button: &gtk::Button) -> Option<Self> {
+        let overlay = button
+            .ancestor(gtk::Overlay::static_type())?
+            .downcast::<gtk::Overlay>()
+            .ok()?;
+        let (left, top) = button.translate_coordinates(&overlay, 0, 0)?;
+        let width = button.allocated_width();
+
+        let ghost = gtk::Button::new();
+        ghost.set_always_show_image(true);
+        ghost.set_relief(ReliefStyle::None);
+        BUTTON_CSS_PROVIDER.with(|provider| {
+            ghost
+                .style_context()
+                .add_provider(provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        });
+
+        // Look the same as the real button, including any classes from app rules.
+        for class in button.style_context().list_classes() {
+            ghost.style_context().add_class(&class);
+        }
+        ghost.style_context().add_class("dragging");
+        if let Some(image) = button
+            .image()
+            .and_then(|image| image.downcast::<gtk::Image>().ok())
+        {
+            let copy = match image.surface() {
+                Some(surface) => gtk::Image::from_surface(Some(&surface)),
+                None => gtk::Image::from_icon_name(image.icon_name().as_deref(), IconSize::Button),
+            };
+            ghost.set_image(Some(&copy));
+        }
+
+        ghost.set_size_request(width, button.allocated_height());
+        ghost.set_halign(gtk::Align::Start);
+        ghost.set_valign(gtk::Align::Start);
+        ghost.set_margin_top(top.max(0));
+
+        overlay.add_overlay(&ghost);
+        overlay.set_overlay_pass_through(&ghost, true);
+        ghost.show_all();
+        button.set_opacity(0.0);
+
+        let ghost = Self {
+            button: ghost,
+            overlay,
+            width,
+        };
+        ghost.move_to(left);
+        Some(ghost)
+    }
+
+    /// Moves the ghost so its left edge is at `x` in the overlay, keeping it within the taskbar.
+    fn move_to(&self, x: i32) {
+        let x = x.clamp(0, (self.overlay.allocated_width() - self.width).max(0));
+        self.button.set_margin_start(x);
+    }
+
+    fn remove(self, button: &gtk::Button) {
+        self.overlay.remove(&self.button);
+        button.set_opacity(1.0);
+    }
 }
 
 impl Debug for Button {
@@ -215,28 +295,41 @@ impl Button {
 
                     tracing::debug!(window_id, "drag started");
                     drag.active.set(true);
-                    button.style_context().add_class("dragging");
+                    drag.ghost.replace(Ghost::new(button));
                 }
 
-                let Some(container) = button
-                    .parent()
-                    .and_then(|parent| parent.downcast::<gtk::Box>().ok())
-                else {
-                    return Propagation::Proceed;
+                let ghost = drag.ghost.borrow();
+                let Some(ghost) = ghost.as_ref() else {
+                    return Propagation::Stop;
                 };
 
-                // Put the button in front of the first button whose centre is right of the pointer.
-                // Siblings share the container's coordinate space, so we compare in that.
+                // Keep the point the button was grabbed at under the pointer.
                 let (x, y) = event.position();
-                if let Some((x, _)) = button.translate_coordinates(&container, x as i32, y as i32) {
-                    let x = x + container.allocation().x();
+                let Some((x, _)) = button.translate_coordinates(&ghost.overlay, x as i32, y as i32)
+                else {
+                    return Propagation::Stop;
+                };
+                let left = x - start_x as i32;
+                ghost.move_to(left);
+
+                // Move the real (invisible) button to the slot the ghost is over, so the other
+                // buttons make room for it. This uses where the ghost would be if it could leave
+                // the taskbar: it stops level with the end buttons, and dragging further should
+                // still count as passing them.
+                if let Some(container) = button
+                    .parent()
+                    .and_then(|parent| parent.downcast::<gtk::Box>().ok())
+                {
+                    let centre = left + ghost.width / 2;
                     let index = container
                         .children()
                         .iter()
                         .filter(|child| *child != button.upcast_ref::<gtk::Widget>())
                         .filter(|child| {
-                            let allocation = child.allocation();
-                            allocation.x() + allocation.width() / 2 < x
+                            let width = child.allocated_width();
+                            child
+                                .translate_coordinates(&ghost.overlay, width / 2, 0)
+                                .is_some_and(|(x, _)| x < centre)
                         })
                         .count();
                     container.reorder_child(button, index as i32);
@@ -250,7 +343,9 @@ impl Button {
         let finish = move |button: &gtk::Button| {
             drag.start.set(None);
             if drag.active.replace(false) {
-                button.style_context().remove_class("dragging");
+                if let Some(ghost) = drag.ghost.take() {
+                    ghost.remove(button);
+                }
 
                 // Releasing the button will also emit a click straight after this, which we
                 // don't want.

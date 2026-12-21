@@ -107,8 +107,9 @@ dragging it within its own column moves it up or down in that column. The
 dragged window is focused, since that's the window Niri's move actions apply to.
 Floating windows can't be moved this way.
 
-While a button is being dragged, it has the `dragging` class, so it can be
-styled like the others:
+While a button is being dragged, a copy of it follows the pointer, and the
+button itself is hidden, leaving a gap where the window will go. The copy has the
+`dragging` class, so it can be styled like the others:
 
 ```css
 .niri-taskbar button.dragging {
