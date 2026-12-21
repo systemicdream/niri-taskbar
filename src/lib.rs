@@ -3,7 +3,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
 };
 
-use button::Button;
+use button::{Button, Layout};
 use config::Config;
 use error::Error;
 use futures::StreamExt;
@@ -18,7 +18,7 @@ use waybar_cffi::{
     gtk::{
         self, Orientation, gio,
         glib::MainContext,
-        prelude::Cast,
+        prelude::{Cast, OverlayExt},
         traits::{BoxExt, ContainerExt, StyleContextExt, WidgetExt},
     },
     waybar_module,
@@ -77,6 +77,7 @@ async fn init(info: &waybar_cffi::InitInfo, state: State) -> Result<(), Error> {
 
     // The overlay lets a dragged button float above the others.
     let overlay = gtk::Overlay::new();
+    overlay.style_context().add_class("niri-taskbar-overlay");
     overlay.add(&container);
     overlay.show();
     root.add(&overlay);
@@ -90,8 +91,8 @@ async fn init(info: &waybar_cffi::InitInfo, state: State) -> Result<(), Error> {
 
 struct Instance {
     buttons: BTreeMap<u64, Button>,
-    /// The boxes that stack the buttons of each column.
-    columns: BTreeMap<ColumnKey, gtk::Box>,
+    /// The widgets that hold the buttons of each column.
+    columns: BTreeMap<ColumnKey, Column>,
     container: gtk::Box,
     last_snapshot: Option<Snapshot>,
     state: State,
@@ -398,58 +399,58 @@ impl Instance {
                     .should_show(window.output().unwrap_or_default())
             })
             .collect();
-        let mut rows = BTreeMap::<ColumnKey, usize>::new();
-        for window in &shown {
-            *rows.entry(ColumnKey::of(window)).or_default() += 1;
+
+        // The snapshot has each column's windows together, from top to bottom.
+        let mut groups: Vec<(ColumnKey, Vec<&Window>)> = Vec::new();
+        for window in shown {
+            let key = ColumnKey::of(window);
+            match groups.last_mut() {
+                Some((last, windows)) if *last == key => windows.push(window),
+                _ => groups.push((key, vec![window])),
+            }
         }
 
-        for window in shown {
-            // Each column gets a box that stacks its windows' buttons from top to bottom, like
-            // the windows themselves.
-            let key = ColumnKey::of(window);
+        for (key, group) in groups {
             omitted_columns.remove(&key);
             let column = self
                 .columns
                 .entry(key)
-                .or_insert_with(|| {
-                    let column = gtk::Box::new(Orientation::Vertical, 0);
-                    column.set_homogeneous(true);
-                    column.style_context().add_class("column");
-                    self.container.add(&column);
-                    column
-                })
+                .or_insert_with(|| Column::new(&self.container))
                 .clone();
 
-            let button = match self.buttons.entry(window.id) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => entry.insert(Button::new(&self.state, window)),
-            };
+            // Two windows split the column diagonally, so their icons can be bigger; more than
+            // that are stacked in bands.
+            let split = group.len() == 2;
+            for (index, window) in group.iter().enumerate() {
+                let button = match self.buttons.entry(window.id) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(Button::new(&self.state, window)),
+                };
 
-            // Windows move between columns, so the button may be in another column's box.
-            let widget = button.widget().upcast_ref::<gtk::Widget>();
-            if widget.parent().as_ref() != Some(column.upcast_ref()) {
-                if let Some(parent) = widget
-                    .parent()
-                    .and_then(|parent| parent.downcast::<gtk::Container>().ok())
-                {
-                    parent.remove(widget);
+                button.set_layout(match (split, group.len(), index) {
+                    (true, _, 0) => Layout::TopLeft,
+                    (true, _, _) => Layout::BottomRight,
+                    (false, 1, _) => Layout::Single,
+                    _ => Layout::Stacked,
+                });
+                button.set_focus(window.is_focused);
+                button.set_title(window.title.as_deref());
+
+                // Ensure we don't remove this button from the container.
+                omitted.remove(&window.id);
+
+                // Windows move between columns, so the button may be somewhere else.
+                let widget = button.widget().upcast_ref::<gtk::Widget>();
+                if split && index == 1 {
+                    column.put_on_top(widget);
+                } else {
+                    column.put_in_stack(widget);
                 }
-                column.add(widget);
             }
 
-            // Update the window properties.
-            button.set_rows(rows.get(&key).copied().unwrap_or(1));
-            button.set_focus(window.is_focused);
-            button.set_title(window.title.as_deref());
-
-            // Ensure we don't remove this button from the container.
-            omitted.remove(&window.id);
-
-            // Since we get the windows in order in the snapshot, with each column's windows
-            // together, we can just push this to the back and then let other widgets push in
-            // front as we iterate.
-            self.container.reorder_child(&column, -1);
-            column.reorder_child(widget, -1);
+            // Since we get the windows in order in the snapshot, we can just push this to the
+            // back and then let other widgets push in front as we iterate.
+            self.container.reorder_child(&column.overlay, -1);
         }
 
         // Remove any windows and columns that no longer exist.
@@ -466,7 +467,7 @@ impl Instance {
         }
         for key in omitted_columns.into_iter() {
             if let Some(column) = self.columns.remove(&key) {
-                self.container.remove(&column);
+                self.container.remove(&column.overlay);
             }
         }
 
@@ -488,12 +489,12 @@ impl Instance {
                     .container
                     .children()
                     .iter()
-                    .filter_map(|column| column.downcast_ref::<gtk::Container>())
-                    .flat_map(|column| column.children())
+                    .flat_map(button::column_buttons)
                     .filter_map(|child| {
-                        let (id, _) = self.buttons.iter().find(|(_, button)| {
-                            button.widget().upcast_ref::<gtk::Widget>() == &child
-                        })?;
+                        let (id, _) = self
+                            .buttons
+                            .iter()
+                            .find(|(_, button)| button.widget() == &child)?;
                         let window = windows.iter().find(|window| window.id == *id)?;
                         Some(reorder::Tile {
                             id: *id,
@@ -533,6 +534,56 @@ impl Instance {
                 self.process_window_snapshot(windows, filter).await;
             }
         }
+    }
+}
+
+/// The widgets for one column on the taskbar.
+///
+/// Buttons normally go in the stack, a box that lays them out top to bottom. When a column is split
+/// diagonally, the bottom right button goes on top of the stack instead, filling the same space.
+#[derive(Debug, Clone)]
+struct Column {
+    overlay: gtk::Overlay,
+    stack: gtk::Box,
+}
+
+impl Column {
+    fn new(container: &gtk::Box) -> Self {
+        let stack = gtk::Box::new(Orientation::Vertical, 0);
+        stack.set_homogeneous(true);
+
+        let overlay = gtk::Overlay::new();
+        overlay.style_context().add_class("column");
+        overlay.add(&stack);
+        container.add(&overlay);
+
+        Self { overlay, stack }
+    }
+
+    /// Puts a button at the bottom of the stack.
+    fn put_in_stack(&self, widget: &gtk::Widget) {
+        if widget.parent().as_ref() != Some(self.stack.upcast_ref()) {
+            remove_from_parent(widget);
+            self.stack.add(widget);
+        }
+        self.stack.reorder_child(widget, -1);
+    }
+
+    /// Puts a button on top of the stack, filling the column.
+    fn put_on_top(&self, widget: &gtk::Widget) {
+        if widget.parent().as_ref() != Some(self.overlay.upcast_ref()) {
+            remove_from_parent(widget);
+            self.overlay.add_overlay(widget);
+        }
+    }
+}
+
+fn remove_from_parent(widget: &gtk::Widget) {
+    if let Some(parent) = widget
+        .parent()
+        .and_then(|parent| parent.downcast::<gtk::Container>().ok())
+    {
+        parent.remove(widget);
     }
 }
 

@@ -12,8 +12,8 @@ use waybar_cffi::gtk::{
     gdk_pixbuf::Pixbuf,
     glib::{self, Propagation},
     prelude::{
-        BoxExt, ButtonExt, Cast, ContainerExt, CssProviderExt, GdkPixbufExt, IconThemeExt,
-        ImageExt, OverlayExt, StaticType, StyleContextExt, WidgetExt, WidgetExtManual,
+        BinExt, BoxExt, ButtonExt, Cast, ContainerExt, CssProviderExt, GdkPixbufExt, IconThemeExt,
+        ImageExt, IsA, OverlayExt, StyleContextExt, WidgetExt, WidgetExtManual,
     },
 };
 
@@ -24,9 +24,181 @@ pub struct Button {
     app_id: Option<String>,
     button: gtk::Button,
     drag: Rc<Drag>,
-    /// How many buttons share this button's column.
-    rows: Cell<usize>,
     state: State,
+}
+
+/// How a button is laid out within its column.
+///
+/// This is kept in the button's style classes, so that it can be read from any button widget and
+/// styled, and so that dragging can swap the halves of a split column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// The only window in its column.
+    Single,
+    /// One of three or more windows in a column, which are stacked in horizontal bands.
+    Stacked,
+    /// The top of two windows in a column, which get a triangle each, split diagonally.
+    TopLeft,
+    /// The bottom of two windows in a column.
+    BottomRight,
+}
+
+impl Layout {
+    const CLASSES: [&str; 3] = ["stacked", "top-left", "bottom-right"];
+
+    /// The share of the button's height that an icon gets in a triangle.
+    ///
+    /// Icons sit in their triangle's corner, and only their inner corner is cut off by the
+    /// diagonal, which is usually transparent anyway.
+    const CORNER_ICON_SCALE: f64 = 0.7;
+
+    /// Reads the layout of a button.
+    pub fn of(button: &impl IsA<gtk::Widget>) -> Self {
+        let context = button.style_context();
+        if context.has_class("top-left") {
+            Self::TopLeft
+        } else if context.has_class("bottom-right") {
+            Self::BottomRight
+        } else if context.has_class("stacked") {
+            Self::Stacked
+        } else {
+            Self::Single
+        }
+    }
+
+    fn class(self) -> Option<&'static str> {
+        match self {
+            Self::Single => None,
+            Self::Stacked => Some("stacked"),
+            Self::TopLeft => Some("top-left"),
+            Self::BottomRight => Some("bottom-right"),
+        }
+    }
+
+    fn is_corner(self) -> bool {
+        matches!(self, Self::TopLeft | Self::BottomRight)
+    }
+
+    fn opposite(self) -> Self {
+        match self {
+            Self::TopLeft => Self::BottomRight,
+            Self::BottomRight => Self::TopLeft,
+            other => other,
+        }
+    }
+
+    /// Sets the layout of a button: its classes, how its icon is aligned, and the area that
+    /// responds to the pointer.
+    fn apply(self, button: &gtk::Button) {
+        let context = button.style_context();
+        for class in Self::CLASSES {
+            context.remove_class(class);
+        }
+        if let Some(class) = self.class() {
+            context.add_class(class);
+        }
+
+        align_image(button);
+        update_input_shape(button);
+        button.queue_draw();
+    }
+
+    /// Returns the range of x within a triangle of a `width` by `height` button on row `y`.
+    fn row(self, y: i32, width: i32, height: i32) -> (i32, i32) {
+        let diagonal = width - (y * width + height / 2) / height.max(1);
+        match self {
+            Self::TopLeft => (0, diagonal),
+            Self::BottomRight => (diagonal, width),
+            _ => (0, width),
+        }
+    }
+}
+
+/// Aligns a button's icon to its corner, if it has one.
+fn align_image(button: &gtk::Button) {
+    let (halign, valign) = match Layout::of(button) {
+        Layout::TopLeft => (gtk::Align::Start, gtk::Align::Start),
+        Layout::BottomRight => (gtk::Align::End, gtk::Align::End),
+        _ => (gtk::Align::Center, gtk::Align::Center),
+    };
+
+    // The image may be wrapped in other widgets inside the button, which also need aligning.
+    let mut widget = button.image();
+    while let Some(current) = widget {
+        if current == *button.upcast_ref::<gtk::Widget>() {
+            break;
+        }
+        current.set_halign(halign);
+        current.set_valign(valign);
+        widget = current.parent();
+    }
+}
+
+/// Limits the part of a button that responds to the pointer to its triangle, if it has one.
+///
+/// Only the bottom right button of a split column needs this: it lies on top of the top left
+/// button in an overlay, which gives it its own window that can be shaped. Pointer events outside
+/// the shape fall through to the top left button underneath.
+fn update_input_shape(button: &gtk::Button) {
+    if button
+        .parent()
+        .and_then(|parent| parent.downcast::<gtk::Overlay>().ok())
+        .is_none()
+    {
+        return;
+    }
+    let Some(window) = button.window() else {
+        return;
+    };
+
+    let layout = Layout::of(button);
+    let (width, height) = (button.allocated_width(), button.allocated_height());
+    let region = gtk::cairo::Region::create();
+    for y in 0..height {
+        let (left, right) = layout.row(y, width, height);
+        if right > left {
+            let _ =
+                region.union_rectangle(&gtk::cairo::RectangleInt::new(left, y, right - left, 1));
+        }
+    }
+    window.input_shape_combine_region(&region, 0, 0);
+}
+
+/// Returns the buttons of a column, from the top of the column to the bottom.
+pub fn column_buttons(column: &gtk::Widget) -> Vec<gtk::Button> {
+    let mut buttons: Vec<gtk::Button> = Vec::new();
+    if let Some(column) = column.downcast_ref::<gtk::Container>() {
+        for child in column.children() {
+            if let Ok(button) = child.clone().downcast::<gtk::Button>() {
+                buttons.push(button);
+            } else if let Some(stack) = child.downcast_ref::<gtk::Container>() {
+                buttons.extend(
+                    stack
+                        .children()
+                        .into_iter()
+                        .filter_map(|child| child.downcast::<gtk::Button>().ok()),
+                );
+            }
+        }
+    }
+
+    // A split column's buttons are wherever they were put, but their layout says which is on top.
+    if buttons.iter().any(|button| Layout::of(button).is_corner()) {
+        buttons.sort_by_key(|button| Layout::of(button) != Layout::TopLeft);
+    }
+    buttons
+}
+
+/// Finds the nearest ancestor of a widget with the given style class.
+fn ancestor_with_class(widget: &impl IsA<gtk::Widget>, class: &str) -> Option<gtk::Widget> {
+    let mut current = widget.parent();
+    while let Some(widget) = current {
+        if widget.style_context().has_class(class) {
+            return Some(widget);
+        }
+        current = widget.parent();
+    }
+    None
 }
 
 /// The state of a drag of a button.
@@ -58,8 +230,7 @@ struct Ghost {
 
 impl Ghost {
     fn new(button: &gtk::Button) -> Option<Self> {
-        let overlay = button
-            .ancestor(gtk::Overlay::static_type())?
+        let overlay = ancestor_with_class(button, "niri-taskbar-overlay")?
             .downcast::<gtk::Overlay>()
             .ok()?;
         let (left, top) = button.translate_coordinates(&overlay, 0, 0)?;
@@ -182,13 +353,13 @@ impl Button {
             app_id,
             button,
             drag: Rc::default(),
-            rows: Cell::new(1),
             state,
         };
 
         // Set up our event handlers. It's easier to do this with self already available.
         button.connect_click_handler(window.id);
         button.connect_drag_handlers(window.id);
+        button.connect_triangle_handlers();
         button.connect_size_allocate(icon_path);
 
         button
@@ -239,20 +410,21 @@ impl Button {
         self.button.style_context().add_class("urgent");
     }
 
-    /// Sets how many buttons share this button's column.
-    pub fn set_rows(&self, rows: usize) {
-        if self.rows.replace(rows) != rows {
-            let context = self.button.style_context();
-            if rows > 1 {
-                context.add_class("stacked");
-            } else {
-                context.remove_class("stacked");
-            }
+    /// Sets how the button is laid out within its column.
+    pub fn set_layout(&self, layout: Layout) {
+        let old = Layout::of(&self.button);
+        if old == layout {
+            return;
+        }
+        layout.apply(&self.button);
 
-            // The icon is sized to fit the button, but the button can't shrink below the icon's
-            // current size, so the old icon would make the column (and the bar) grow to fit all
-            // the buttons at their old size. Without an icon, the button is sized from the bar,
-            // and the icon is reloaded to fit that.
+        // The icon is sized to fit the button, but the button can't shrink below the icon's
+        // current size, so an old icon could make the column (and the bar) grow. Without an icon,
+        // the button is sized from the bar, and the icon is reloaded to fit that. Swapping
+        // corners doesn't change the size.
+        if old.is_corner() != layout.is_corner()
+            || (old == Layout::Stacked) != (layout == Layout::Stacked)
+        {
             self.button.set_image(None::<&gtk::Widget>);
         }
     }
@@ -281,6 +453,48 @@ impl Button {
                 tracing::warn!(%e, id = window_id, "error trying to activate window");
             }
         });
+    }
+
+    /// Draws and shapes the button as a triangle when it shares a split column.
+    fn connect_triangle_handlers(&self) {
+        // Gtk restores the drawing state after each draw handler, so a clip set here wouldn't
+        // apply to the button drawing itself afterwards. Instead, a triangle button is drawn here,
+        // the same way the button would draw itself: background, frame, then its icon.
+        self.button.connect_draw(|button, cr| {
+            let layout = Layout::of(button);
+            if layout.is_corner() {
+                let (width, height) = (
+                    f64::from(button.allocated_width()),
+                    f64::from(button.allocated_height()),
+                );
+                match layout {
+                    Layout::TopLeft => {
+                        cr.move_to(0.0, 0.0);
+                        cr.line_to(width, 0.0);
+                        cr.line_to(0.0, height);
+                    }
+                    _ => {
+                        cr.move_to(width, 0.0);
+                        cr.line_to(width, height);
+                        cr.line_to(0.0, height);
+                    }
+                }
+                cr.close_path();
+                cr.clip();
+
+                let context = button.style_context();
+                gtk::render_background(&context, cr, 0.0, 0.0, width, height);
+                gtk::render_frame(&context, cr, 0.0, 0.0, width, height);
+                if let Some(child) = button.child() {
+                    button.propagate_draw(&child, cr);
+                }
+                return Propagation::Stop;
+            }
+            Propagation::Proceed
+        });
+
+        self.button
+            .connect_size_allocate(|button, _| update_input_shape(button));
     }
 
     /// Lets the button be dragged along the taskbar to move its window.
@@ -344,9 +558,7 @@ impl Button {
                 // if it could leave the taskbar: it stops level with the end buttons, and dragging
                 // further should still count as passing them.
                 let (centre_x, centre_y) = (left + ghost.width / 2, top + ghost.height / 2);
-                let column = button
-                    .parent()
-                    .and_then(|parent| parent.downcast::<gtk::Box>().ok());
+                let column = ancestor_with_class(button, "column");
                 let container = column
                     .as_ref()
                     .and_then(|column| column.parent())
@@ -365,18 +577,46 @@ impl Button {
                         .count();
                     container.reorder_child(&column, index as i32);
 
-                    let index = column
-                        .children()
-                        .iter()
-                        .filter(|child| *child != button.upcast_ref::<gtk::Widget>())
-                        .filter(|child| {
-                            let height = child.allocated_height();
-                            child
-                                .translate_coordinates(&ghost.overlay, 0, height / 2)
-                                .is_some_and(|(_, y)| y < centre_y)
-                        })
-                        .count();
-                    column.reorder_child(button, index as i32);
+                    let layout = Layout::of(button);
+                    if layout.is_corner() {
+                        // In a split column, dragging up or down swaps the halves. Only vertical
+                        // movement counts, since the column itself follows the ghost sideways, and
+                        // the ghost has to move a quarter of the way past the middle, so that the
+                        // halves don't swap back and forth around it.
+                        if let Some((_, y)) = column.translate_coordinates(&ghost.overlay, 0, 0) {
+                            let down = f64::from(centre_y - y)
+                                / f64::from(column.allocated_height().max(1));
+                            let wanted = if down < 0.25 {
+                                Layout::TopLeft
+                            } else if down > 0.75 {
+                                Layout::BottomRight
+                            } else {
+                                layout
+                            };
+                            if wanted != layout {
+                                for other in column_buttons(&column) {
+                                    let other_layout = Layout::of(&other);
+                                    other_layout.opposite().apply(&other);
+                                }
+                            }
+                        }
+                    } else if let Some(stack) = button
+                        .parent()
+                        .and_then(|parent| parent.downcast::<gtk::Box>().ok())
+                    {
+                        let index = stack
+                            .children()
+                            .iter()
+                            .filter(|child| *child != button.upcast_ref::<gtk::Widget>())
+                            .filter(|child| {
+                                let height = child.allocated_height();
+                                child
+                                    .translate_coordinates(&ghost.overlay, 0, height / 2)
+                                    .is_some_and(|(_, y)| y < centre_y)
+                            })
+                            .count();
+                        stack.reorder_child(button, index as i32);
+                    }
                 }
 
                 Propagation::Stop
@@ -471,10 +711,13 @@ impl Button {
                     let margin = context.margin(StateFlags::NORMAL);
                     let padding = context.padding(StateFlags::NORMAL);
 
-                    let size = allocation.height()
+                    let mut size = allocation.height()
                         - border.vertical_size()
                         - margin.vertical_size()
                         - padding.vertical_size();
+                    if Layout::of(button).is_corner() {
+                        size = (f64::from(size) * Layout::CORNER_ICON_SCALE) as i32;
+                    }
 
                     // Now we know the size, we can actually load the image.
                     let image =
@@ -513,6 +756,7 @@ impl Button {
                     let button = button.clone();
                     gtk::glib::source::idle_add_local_once(move || {
                         button.set_image(Some(&image));
+                        align_image(&button);
                     });
                 }
             });
