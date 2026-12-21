@@ -101,15 +101,11 @@ windows`. Note that app IDs are case sensitive.
 
 ### Columns
 
-Windows that share a column in Niri share a slot on the taskbar. Two windows
-split the slot diagonally: the top window gets the top left triangle, and the
-bottom window the bottom right, which leaves room for bigger icons. Three or
-more windows are stacked in bands, in the same order as the windows. Each part
-is a button for its own window.
-
-Each slot has the `column` class. Buttons in a split slot have the `top-left`
-or `bottom-right` class, and buttons in a stacked slot have the `stacked` class,
-if you want to style them:
+Windows that share a column in Niri share a slot on the taskbar, with their
+buttons stacked in the same order as the windows: two windows split the slot in
+half, three into thirds, and so on. Each part is a button for its own window.
+Each slot is a box with the `column` class, and buttons that share a slot have
+the `stacked` class, if you want to style them:
 
 ```css
 .niri-taskbar .column {

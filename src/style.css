@@ -6,7 +6,7 @@ button {
   min-height: 0;
 }
 
-/* Three or more buttons that share a column split the bar's height between them. */
+/* Buttons that share a column split the bar's height between them. */
 button.stacked {
   padding-top: 0;
   padding-bottom: 0;
