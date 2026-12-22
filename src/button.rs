@@ -20,6 +20,7 @@ use waybar_cffi::gtk::{
 
 use crate::{
     column::Columns,
+    preview::Preview,
     state::{Event, State},
 };
 
@@ -42,6 +43,7 @@ pub struct Button {
     button: gtk::Button,
     columns: Columns,
     drag: Rc<Drag>,
+    preview: Preview,
     /// How many buttons share this button's column.
     rows: Cell<usize>,
     state: State,
@@ -296,6 +298,7 @@ impl Button {
 
         let button = Self {
             app_id,
+            preview: Preview::new(window.id, &button, state.config().previews_enabled()),
             button,
             columns: columns.clone(),
             drag: Rc::default(),
@@ -306,6 +309,7 @@ impl Button {
         // Set up our event handlers. It's easier to do this with self already available.
         button.connect_click_handler(window.id);
         button.connect_drag_handlers(window.id);
+        button.connect_preview_handlers();
         button.connect_size_allocate(icon_path);
 
         button
@@ -327,7 +331,7 @@ impl Button {
     /// Sets the window title.
     #[tracing::instrument(level = "TRACE")]
     pub fn set_title(&self, title: Option<&str>) {
-        self.button.set_tooltip_text(title);
+        self.preview.set_title(title);
 
         // Apply any app styling rules.
         if let Some(app_id) = &self.app_id {
@@ -346,6 +350,11 @@ impl Button {
                 }
             }
         }
+    }
+
+    /// Sets the size of the window, which the preview is sized to match.
+    pub fn set_window_size(&self, size: (i32, i32)) {
+        self.preview.set_window_size(size);
     }
 
     /// Sets the window to urgent: that is, needing attention.
@@ -404,6 +413,34 @@ impl Button {
                 tracing::warn!(%e, id = window_id, "error trying to activate window");
             }
         });
+    }
+
+    /// Shows a preview of the window while the pointer is on the button.
+    fn connect_preview_handlers(&self) {
+        let drag = self.drag.clone();
+        let preview = self.preview.clone();
+        self.button.connect_enter_notify_event(move |_, _| {
+            // Previews would get in the way of dragging.
+            if drag.start.get().is_none() {
+                preview.enter();
+            }
+            Propagation::Proceed
+        });
+
+        let preview = self.preview.clone();
+        self.button.connect_leave_notify_event(move |_, _| {
+            preview.leave();
+            Propagation::Proceed
+        });
+
+        let preview = self.preview.clone();
+        self.button.connect_button_press_event(move |_, _| {
+            preview.leave();
+            Propagation::Proceed
+        });
+
+        let preview = self.preview.clone();
+        self.button.connect_unmap(move |_| preview.leave());
     }
 
     /// Lets the button be dragged along the taskbar to move its window.

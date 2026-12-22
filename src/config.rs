@@ -12,6 +12,8 @@ pub struct Config {
     #[serde(default)]
     notifications: Notifications,
     #[serde(default)]
+    previews: Previews,
+    #[serde(default)]
     show_all_outputs: bool,
 }
 
@@ -35,6 +37,18 @@ impl Default for Notifications {
             use_desktop_entry: true,
             use_fuzzy_matching: Default::default(),
         }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Previews {
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+impl Default for Previews {
+    fn default() -> Self {
+        Self { enabled: true }
     }
 }
 
@@ -94,6 +108,11 @@ impl Config {
 
     pub fn notifications_use_fuzzy_matching(&self) -> bool {
         self.notifications.use_fuzzy_matching
+    }
+
+    /// Returns true if hovering over a button should show a picture of its window.
+    pub fn previews_enabled(&self) -> bool {
+        self.previews.enabled
     }
 
     pub fn show_all_outputs(&self) -> bool {

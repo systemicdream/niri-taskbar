@@ -38,3 +38,16 @@ button.dragging.stacking {
   background: rgba(255, 255, 255, 0.4);
   box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.9);
 }
+
+window.niri-taskbar-popup {
+  background: transparent;
+}
+
+/* The preview shown when hovering over a button. */
+.niri-taskbar-preview {
+  background: rgba(30, 30, 30, 0.95);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 6px;
+  color: white;
+  padding: 8px;
+}

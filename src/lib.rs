@@ -33,6 +33,7 @@ mod icon;
 mod niri;
 mod notify;
 mod output;
+mod preview;
 mod process;
 mod reorder;
 mod state;
@@ -441,6 +442,7 @@ impl Instance {
             button.set_rows(rows.get(&key).copied().unwrap_or(1));
             button.set_focus(window.is_focused);
             button.set_title(window.title.as_deref());
+            button.set_window_size(window.layout.window_size);
 
             // Ensure we don't remove this button from the container.
             omitted.remove(&window.id);

@@ -34,6 +34,9 @@ distro, let me know and I'll update the README.)
 - Gtk+ 3 (including the development package on distros that separate those out)
 - Waybar 0.12.0 (or any version that's API compatible with 0.12, which will
   _probably_ include later versions, but I have no actual knowledge there)
+- For [window previews](#window-previews), GStreamer's `gst-launch-1.0`, along
+  with its OpenGL and PipeWire plugins. This is optional, and only needed when
+  running the taskbar, not when building it.
 
 ### Building
 
@@ -142,6 +145,40 @@ others:
 
 .niri-taskbar .column.stack-target {
   background: rgba(255, 255, 255, 0.4);
+}
+```
+
+### Window previews
+
+Resting the pointer on a button shows the window's title and a live picture of the
+window. The picture comes from Niri's screencast support, so while a preview is
+shown:
+
+- anything that shows when the screen is being recorded, such as Waybar's
+  `privacy` module, will show a screencast.
+- windows with a `block-out-from` window rule are blacked out.
+
+If the window can't be captured, only the title is shown. You can also turn the
+pictures off:
+
+```jsonc
+{
+  "cffi/niri-taskbar": {
+    // other settings
+    "previews": {
+      "enabled": false,
+    },
+  },
+}
+```
+
+The preview has the `niri-taskbar-preview` class. It's in a window of its own, so
+it isn't inside `.niri-taskbar`:
+
+```css
+.niri-taskbar-preview {
+  background: #302330;
+  border-radius: 3px;
 }
 ```
 
