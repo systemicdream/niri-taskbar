@@ -3,6 +3,7 @@ use std::{
     fmt::Debug,
     path::PathBuf,
     rc::Rc,
+    time::Duration,
 };
 
 use waybar_cffi::gtk::{
@@ -13,33 +14,147 @@ use waybar_cffi::gtk::{
     glib::{self, Propagation},
     prelude::{
         BoxExt, ButtonExt, Cast, ContainerExt, CssProviderExt, GdkPixbufExt, IconThemeExt,
-        ImageExt, OverlayExt, StaticType, StyleContextExt, WidgetExt, WidgetExtManual,
+        ImageExt, IsA, OverlayExt, StaticType, StyleContextExt, WidgetExt, WidgetExtManual,
     },
 };
 
-use crate::state::{Event, State};
+use crate::{
+    column::Columns,
+    state::{Event, State},
+};
+
+/// The mouse button that drags a window.
+const PRIMARY: u32 = 1;
+
+/// The mouse button that drags a window's whole column.
+const MIDDLE: u32 = 2;
+
+/// How long a button has to be held over another column before it'll be stacked onto it.
+const STACK_DELAY: Duration = Duration::from_millis(400);
+
+/// How much of a column's width, at each side, a button can be dragged over without being held over
+/// the column. Beyond the far side, the column moves out of the way.
+const STACK_MARGIN: f64 = 0.25;
 
 /// A taskbar button.
 pub struct Button {
     app_id: Option<String>,
     button: gtk::Button,
+    columns: Columns,
     drag: Rc<Drag>,
     /// How many buttons share this button's column.
     rows: Cell<usize>,
     state: State,
 }
 
+/// Where a dragged button was dropped.
+#[derive(Debug)]
+pub enum DropTarget {
+    /// The button, or its column, was moved to a new place in the taskbar.
+    Rearrange,
+    /// The button was held over this column.
+    Stack(gtk::Box),
+    /// The button was dragged out of its column, and dropped before the column with this index in
+    /// the taskbar.
+    Unstack(usize),
+}
+
 /// The state of a drag of a button.
 #[derive(Debug, Default)]
 struct Drag {
-    /// Where the primary button was pressed, relative to the button.
-    start: Cell<Option<(f64, f64)>>,
+    /// Which mouse button was pressed, and where, relative to the button.
+    start: Cell<Option<(u32, (f64, f64))>>,
     /// Whether the pointer has moved far enough for this to be a drag.
     active: Cell<bool>,
     /// Set briefly after a drag, so that releasing the button doesn't also count as a click.
     suppress_click: Cell<bool>,
     /// The copy of the button that follows the pointer during a drag.
     ghost: RefCell<Option<Ghost>>,
+    /// A gap showing where the button will go, if it's been dragged out of a column it shares.
+    gap: RefCell<Option<gtk::Box>>,
+    /// The column the button is being held over.
+    hover: RefCell<Option<Hover>>,
+    /// Where the button was dropped, until that's been dealt with.
+    dropped: RefCell<Option<DropTarget>>,
+}
+
+/// A column that a dragged button is being held over.
+#[derive(Debug)]
+struct Hover {
+    column: gtk::Box,
+    /// The timer that makes this a stack, or `None` once it has.
+    timer: Option<glib::SourceId>,
+}
+
+impl Drag {
+    /// Sets which column, if any, the button is being held over.
+    ///
+    /// Once it's been held over the same column for [`STACK_DELAY`], dropping it stacks it there.
+    fn set_hover(self: &Rc<Self>, column: Option<gtk::Box>) {
+        if self.hover.borrow().as_ref().map(|hover| &hover.column) == column.as_ref() {
+            return;
+        }
+
+        self.take_hover();
+        if let Some(column) = column {
+            let drag = Rc::downgrade(self);
+            let timer = glib::timeout_add_local_once(STACK_DELAY, move || {
+                let Some(drag) = drag.upgrade() else {
+                    return;
+                };
+                if let Some(hover) = drag.hover.borrow_mut().as_mut() {
+                    hover.timer = None;
+                    hover.column.style_context().add_class("stack-target");
+                }
+                if let Some(ghost) = drag.ghost.borrow().as_ref() {
+                    ghost.button.style_context().add_class("stacking");
+                }
+            });
+            self.hover.replace(Some(Hover {
+                column,
+                timer: Some(timer),
+            }));
+        }
+    }
+
+    /// Stops holding the button over a column, and returns the column if the button had been held
+    /// there for long enough to stack it.
+    fn take_hover(&self) -> Option<gtk::Box> {
+        let hover = self.hover.take()?;
+        if let Some(timer) = hover.timer {
+            timer.remove();
+            return None;
+        }
+
+        hover.column.style_context().remove_class("stack-target");
+        if let Some(ghost) = self.ghost.borrow().as_ref() {
+            ghost.button.style_context().remove_class("stacking");
+        }
+        Some(hover.column)
+    }
+
+    /// Opens a gap for the button at the given index in the taskbar, or moves it there.
+    fn open_gap(&self, container: &gtk::Box, index: usize, width: i32) {
+        let mut gap = self.gap.borrow_mut();
+        let gap = gap.get_or_insert_with(|| {
+            let gap = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            gap.style_context().add_class("column");
+            gap.set_size_request(width, -1);
+            container.add(&gap);
+            gap.show();
+            gap
+        });
+        container.reorder_child(gap, index as i32);
+    }
+
+    /// Closes the gap, if there is one, and returns the index it was at.
+    fn close_gap(&self) -> Option<usize> {
+        let gap = self.gap.take()?;
+        let container = gap.parent()?.downcast::<gtk::Box>().ok()?;
+        let index = container.children().iter().position(|child| child == &gap);
+        container.remove(&gap);
+        index
+    }
 }
 
 /// A copy of a dragged button that follows the pointer.
@@ -69,11 +184,7 @@ impl Ghost {
         let ghost = gtk::Button::new();
         ghost.set_always_show_image(true);
         ghost.set_relief(ReliefStyle::None);
-        BUTTON_CSS_PROVIDER.with(|provider| {
-            ghost
-                .style_context()
-                .add_provider(provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
-        });
+        add_base_css(&ghost);
 
         // Look the same as the real button, including any classes from app rules.
         for class in button.style_context().list_classes() {
@@ -151,10 +262,19 @@ thread_local! {
     }
 }
 
+/// Provides the base CSS for part of the taskbar, which users can then extend.
+pub fn add_base_css(widget: &impl IsA<gtk::Widget>) {
+    BUTTON_CSS_PROVIDER.with(|provider| {
+        widget
+            .style_context()
+            .add_provider(provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    });
+}
+
 impl Button {
     /// Instantiates a new button, including creating a new Gtk button internally.
-    #[tracing::instrument(level = "TRACE", fields(app_id = &window.app_id))]
-    pub fn new(state: &State, window: &niri_ipc::Window) -> Self {
+    #[tracing::instrument(level = "TRACE", skip(columns), fields(app_id = &window.app_id))]
+    pub fn new(state: &State, columns: &Columns, window: &niri_ipc::Window) -> Self {
         let state = state.clone();
 
         // Set up the basic image button.
@@ -167,11 +287,7 @@ impl Button {
         button.set_relief(ReliefStyle::None);
 
         // Provide the base CSS for each button that users can then extend.
-        BUTTON_CSS_PROVIDER.with(|provider| {
-            button
-                .style_context()
-                .add_provider(provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
-        });
+        add_base_css(&button);
 
         let app_id = window.app_id.clone();
         let icon_path = app_id
@@ -181,6 +297,7 @@ impl Button {
         let button = Self {
             app_id,
             button,
+            columns: columns.clone(),
             drag: Rc::default(),
             rows: Cell::new(1),
             state,
@@ -257,9 +374,15 @@ impl Button {
         }
     }
 
-    /// Returns whether this button is currently being dragged.
-    pub fn is_dragging(&self) -> bool {
-        self.drag.active.get()
+    /// Returns whether this button is currently being dragged, or has been dropped but the drop
+    /// hasn't been taken yet.
+    pub fn is_dragging_or_dropped(&self) -> bool {
+        self.drag.active.get() || self.drag.dropped.borrow().is_some()
+    }
+
+    /// Takes where this button was last dropped, if that hasn't been done already.
+    pub fn take_drop(&self) -> Option<DropTarget> {
+        self.drag.dropped.take()
     }
 
     /// Returns the actual [`gtk::Button`] widget.
@@ -285,24 +408,28 @@ impl Button {
 
     /// Lets the button be dragged along the taskbar to move its window.
     ///
-    /// While the button is dragged, it's moved within the taskbar to follow the pointer; when it's
+    /// While the button is dragged, the taskbar is rearranged to show where it'll go; when it's
     /// dropped, [`Event::WindowDropped`] is sent so the window can be moved to match.
+    ///
+    /// Dragging with the primary button moves just this window, while dragging with the middle
+    /// button moves its whole column.
     fn connect_drag_handlers(&self, window_id: u64) {
         // Without this, the button only gets motion events when the pointer enters or leaves it.
         self.button.add_events(EventMask::BUTTON_MOTION_MASK);
 
         let drag = self.drag.clone();
         self.button.connect_button_press_event(move |_, event| {
-            if event.button() == 1 {
-                drag.start.set(Some(event.position()));
+            if matches!(event.button(), PRIMARY | MIDDLE) && !drag.active.get() {
+                drag.start.set(Some((event.button(), event.position())));
             }
             Propagation::Proceed
         });
 
         let drag = self.drag.clone();
+        let columns = self.columns.clone();
         self.button
             .connect_motion_notify_event(move |button, event| {
-                let Some((start_x, start_y)) = drag.start.get() else {
+                let Some((pressed, (start_x, start_y))) = drag.start.get() else {
                     return Propagation::Proceed;
                 };
 
@@ -321,63 +448,31 @@ impl Button {
 
                     tracing::debug!(window_id, "drag started");
                     drag.active.set(true);
+                    drag.dropped.replace(None);
                     drag.ghost.replace(Ghost::new(button));
                 }
 
-                let ghost = drag.ghost.borrow();
-                let Some(ghost) = ghost.as_ref() else {
-                    return Propagation::Stop;
-                };
-
                 // Keep the point the button was grabbed at under the pointer.
-                let (x, y) = event.position();
-                let Some((x, y)) = button.translate_coordinates(&ghost.overlay, x as i32, y as i32)
-                else {
-                    return Propagation::Stop;
+                let centre = {
+                    let ghost = drag.ghost.borrow();
+                    let Some(ghost) = ghost.as_ref() else {
+                        return Propagation::Stop;
+                    };
+                    let (x, y) = event.position();
+                    let Some((x, y)) =
+                        button.translate_coordinates(&ghost.overlay, x as i32, y as i32)
+                    else {
+                        return Propagation::Stop;
+                    };
+                    let (left, top) = (x - start_x as i32, y - start_y as i32);
+                    ghost.move_to(left, top);
+
+                    // This is where the ghost would be if it could leave the taskbar: it stops
+                    // level with the end buttons, and dragging further should still count as
+                    // passing them.
+                    (left + ghost.width / 2, top + ghost.height / 2)
                 };
-                let (left, top) = (x - start_x as i32, y - start_y as i32);
-                ghost.move_to(left, top);
-
-                // Move the real (invisible) button to the slot the ghost is over, so the other
-                // buttons make room for it: sideways, its whole column moves among the columns,
-                // and up or down, it moves within its column. This uses where the ghost would be
-                // if it could leave the taskbar: it stops level with the end buttons, and dragging
-                // further should still count as passing them.
-                let (centre_x, centre_y) = (left + ghost.width / 2, top + ghost.height / 2);
-                let column = button
-                    .parent()
-                    .and_then(|parent| parent.downcast::<gtk::Box>().ok());
-                let container = column
-                    .as_ref()
-                    .and_then(|column| column.parent())
-                    .and_then(|parent| parent.downcast::<gtk::Box>().ok());
-                if let (Some(column), Some(container)) = (column, container) {
-                    let index = container
-                        .children()
-                        .iter()
-                        .filter(|child| *child != column.upcast_ref::<gtk::Widget>())
-                        .filter(|child| {
-                            let width = child.allocated_width();
-                            child
-                                .translate_coordinates(&ghost.overlay, width / 2, 0)
-                                .is_some_and(|(x, _)| x < centre_x)
-                        })
-                        .count();
-                    container.reorder_child(&column, index as i32);
-
-                    let index = column
-                        .children()
-                        .iter()
-                        .filter(|child| *child != button.upcast_ref::<gtk::Widget>())
-                        .filter(|child| {
-                            let height = child.allocated_height();
-                            child
-                                .translate_coordinates(&ghost.overlay, 0, height / 2)
-                                .is_some_and(|(_, y)| y < centre_y)
-                        })
-                        .count();
-                    column.reorder_child(button, index as i32);
-                }
+                drag_to(&drag, &columns, button, pressed == MIDDLE, centre);
 
                 Propagation::Stop
             });
@@ -387,6 +482,13 @@ impl Button {
         let finish = move |button: &gtk::Button| {
             drag.start.set(None);
             if drag.active.replace(false) {
+                let stack = drag.take_hover();
+                let gap = drag.close_gap();
+                drag.dropped.replace(Some(match (stack, gap) {
+                    (Some(column), _) => DropTarget::Stack(column),
+                    (None, Some(index)) => DropTarget::Unstack(index),
+                    (None, None) => DropTarget::Rearrange,
+                }));
                 if let Some(ghost) = drag.ghost.take() {
                     ghost.remove(button);
                 }
@@ -402,9 +504,14 @@ impl Button {
         };
 
         let release = finish.clone();
+        let drag = self.drag.clone();
         self.button
             .connect_button_release_event(move |button, event: &EventButton| {
-                if event.button() == 1 {
+                if drag
+                    .start
+                    .get()
+                    .is_some_and(|(pressed, _)| pressed == event.button())
+                {
                     release(button);
                 }
                 Propagation::Proceed
@@ -538,6 +645,137 @@ impl Button {
             .and_then(|pixbuf| pixbuf.create_surface(0, button.window().as_ref()))
             .map(|surface| gtk::Image::from_surface(Some(&surface)))
     }
+}
+
+/// Rearranges the taskbar to show where the dragged button will go, given where the centre of its
+/// ghost is.
+///
+/// The real (invisible) button has to stay in its column, so if it has the column to itself, or
+/// `whole_column` is set, the column moves among the others. Otherwise, the button moves within its
+/// column until it's dragged out of the side, when a gap is opened to show where it'll go.
+///
+/// If the button is over the middle of a column it can be stacked onto, that column stays put
+/// instead of making room, so that the button can be held there.
+fn drag_to(
+    drag: &Rc<Drag>,
+    columns: &Columns,
+    button: &gtk::Button,
+    whole_column: bool,
+    (centre_x, centre_y): (i32, i32),
+) {
+    let Some(overlay) = drag.ghost.borrow().as_ref().map(|g| g.overlay.clone()) else {
+        return;
+    };
+    let Some(own) = button
+        .parent()
+        .and_then(|parent| parent.downcast::<gtk::Box>().ok())
+    else {
+        return;
+    };
+    let Some(container) = own
+        .parent()
+        .and_then(|parent| parent.downcast::<gtk::Box>().ok())
+    else {
+        return;
+    };
+    let own_widget = own.upcast_ref::<gtk::Widget>();
+    let own_key = columns.key_of(own_widget);
+
+    // The left edge and width of a child of the container.
+    let extent = |child: &gtk::Widget| {
+        let (left, _) = child.translate_coordinates(&overlay, 0, 0)?;
+        Some((left, child.allocated_width()))
+    };
+
+    let children = container.children();
+    let position = |widget: &gtk::Widget| children.iter().position(|child| child == widget);
+    let Some(own_position) = position(own_widget) else {
+        return;
+    };
+    let gap_position = drag
+        .gap
+        .borrow()
+        .as_ref()
+        .and_then(|gap| position(gap.upcast_ref()));
+    // Where the button currently would go.
+    let current = gap_position.unwrap_or(own_position);
+
+    let detachable = !whole_column && own.children().len() > 1;
+    let mut index = 0;
+    if detachable {
+        let Some((mut left, width)) = extent(own_widget) else {
+            return;
+        };
+        // A gap just before the column has pushed it along. Without allowing for that, dragging the
+        // button back to the column would close the gap, and move the column out from under it.
+        if gap_position.is_some_and(|gap| gap + 1 == own_position) {
+            left -= extent(&children[current]).map_or(0, |(_, width)| width);
+        }
+
+        if (left..left + width).contains(&centre_x) {
+            drag.set_hover(None);
+            drag.close_gap();
+            reorder_within(&own, button, &overlay, centre_y);
+            return;
+        }
+        if centre_x >= left + width {
+            index += 1;
+        }
+    }
+
+    // Count the columns the button has passed.
+    let mut hover = None;
+    for (i, child) in children.iter().enumerate() {
+        if i == own_position || Some(i) == gap_position {
+            continue;
+        }
+        let Some((left, width)) = extent(child) else {
+            continue;
+        };
+
+        let stackable = !whole_column
+            && own_key
+                .zip(columns.key_of(child))
+                .is_some_and(|(own, other)| own.can_stack_onto(&other));
+        let margin = if stackable { STACK_MARGIN } else { 0.5 };
+        let x = f64::from(centre_x - left);
+        let near = f64::from(width) * margin;
+        let far = f64::from(width) * (1.0 - margin);
+
+        if stackable && (near..=far).contains(&x) {
+            hover = child.downcast_ref::<gtk::Box>().cloned();
+        }
+        // The column only changes sides once the button gets to its far side.
+        if if i < current { x >= near } else { x > far } {
+            index += 1;
+        }
+    }
+
+    drag.set_hover(hover);
+    if detachable {
+        drag.open_gap(&container, index, own.allocated_width());
+    } else {
+        container.reorder_child(&own, index as i32);
+        if !whole_column {
+            reorder_within(&own, button, &overlay, centre_y);
+        }
+    }
+}
+
+/// Moves a button within its column, to where the centre of its ghost is.
+fn reorder_within(column: &gtk::Box, button: &gtk::Button, overlay: &gtk::Overlay, centre_y: i32) {
+    let index = column
+        .children()
+        .iter()
+        .filter(|child| *child != button.upcast_ref::<gtk::Widget>())
+        .filter(|child| {
+            let height = child.allocated_height();
+            child
+                .translate_coordinates(overlay, 0, height / 2)
+                .is_some_and(|(_, y)| y < centre_y)
+        })
+        .count();
+    column.reorder_child(button, index as i32);
 }
 
 trait BorderExt {

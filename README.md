@@ -115,19 +115,33 @@ the `stacked` class, if you want to style them:
 
 ### Rearranging windows
 
-Drag a button along the taskbar to move its window in Niri. Dragging it
-sideways moves the window's whole column, while dragging it up or down moves the
-window within its column. The
-dragged window is focused, since that's the window Niri's move actions apply to.
-Floating windows can't be moved this way.
+Drag a button along the taskbar to move its window in Niri:
+
+- Dragging a button sideways moves its window among the columns.
+- Holding a button over the middle of another slot for a moment, until the slot
+  is highlighted, stacks the window at the bottom of that column when you let go.
+- Dragging a button out of the side of a stack takes its window out of the
+  column, and puts it in a new column where you let go.
+- Dragging a button up or down within a stack moves the window within its column.
+- Dragging with the middle mouse button moves a whole stack at once.
+
+The dragged window is focused, since that's the window Niri's move actions apply
+to. Floating windows can't be moved this way, and windows can only be stacked with
+others on the same workspace.
 
 While a button is being dragged, a copy of it follows the pointer, and the
 button itself is hidden, leaving a gap where the window will go. The copy has the
-`dragging` class, so it can be styled like the others:
+`dragging` class, plus `stacking` once letting go would stack it, and the slot it
+would be stacked onto has the `stack-target` class, so they can be styled like the
+others:
 
 ```css
 .niri-taskbar button.dragging {
   opacity: 0.6;
+}
+
+.niri-taskbar .column.stack-target {
+  background: rgba(255, 255, 255, 0.4);
 }
 ```
 

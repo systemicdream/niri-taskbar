@@ -27,3 +27,14 @@ button:hover {
 button.dragging {
   background: rgba(255, 255, 255, 0.5);
 }
+
+/* The dragged button, once it's been held over a column for long enough to stack onto it. */
+button.dragging.stacking {
+  opacity: 0.6;
+}
+
+/* The column that the dragged button would be stacked onto. */
+.column.stack-target {
+  background: rgba(255, 255, 255, 0.4);
+  box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.9);
+}

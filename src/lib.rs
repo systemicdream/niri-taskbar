@@ -3,7 +3,8 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
 };
 
-use button::Button;
+use button::{Button, DropTarget};
+use column::{ColumnKey, Columns};
 use config::Config;
 use error::Error;
 use futures::StreamExt;
@@ -25,6 +26,7 @@ use waybar_cffi::{
 };
 
 mod button;
+mod column;
 mod config;
 mod error;
 mod icon;
@@ -90,8 +92,7 @@ async fn init(info: &waybar_cffi::InitInfo, state: State) -> Result<(), Error> {
 
 struct Instance {
     buttons: BTreeMap<u64, Button>,
-    /// The boxes that stack the buttons of each column.
-    columns: BTreeMap<ColumnKey, gtk::Box>,
+    columns: Columns,
     container: gtk::Box,
     last_snapshot: Option<Snapshot>,
     state: State,
@@ -380,14 +381,14 @@ impl Instance {
     ) {
         // Reordering the buttons now would yank the dragged button away from the pointer, so
         // hold on to the snapshot until the drop.
-        if self.buttons.values().any(Button::is_dragging) {
+        if self.buttons.values().any(Button::is_dragging_or_dropped) {
             self.last_snapshot = Some(windows);
             return;
         }
 
         // We need to track which, if any, windows and columns are no longer present.
         let mut omitted = self.buttons.keys().copied().collect::<BTreeSet<_>>();
-        let mut omitted_columns = self.columns.keys().copied().collect::<BTreeSet<_>>();
+        let mut omitted_columns = self.columns.keys().into_iter().collect::<BTreeSet<_>>();
 
         let shown: Vec<&Window> = windows
             .iter()
@@ -408,21 +409,20 @@ impl Instance {
             // the windows themselves.
             let key = ColumnKey::of(window);
             omitted_columns.remove(&key);
-            let column = self
-                .columns
-                .entry(key)
-                .or_insert_with(|| {
-                    let column = gtk::Box::new(Orientation::Vertical, 0);
-                    column.set_homogeneous(true);
-                    column.style_context().add_class("column");
-                    self.container.add(&column);
-                    column
-                })
-                .clone();
+            let column = self.columns.get_or_insert_with(key, || {
+                let column = gtk::Box::new(Orientation::Vertical, 0);
+                column.set_homogeneous(true);
+                column.style_context().add_class("column");
+                button::add_base_css(&column);
+                self.container.add(&column);
+                column
+            });
 
             let button = match self.buttons.entry(window.id) {
                 Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => entry.insert(Button::new(&self.state, window)),
+                Entry::Vacant(entry) => {
+                    entry.insert(Button::new(&self.state, &self.columns, window))
+                }
             };
 
             // Windows move between columns, so the button may be in another column's box.
@@ -479,30 +479,64 @@ impl Instance {
 }
 
 impl Instance {
+    /// Returns the IDs of the windows with buttons in the given column boxes, in order.
+    fn windows_in(&self, columns: &[gtk::Widget]) -> Vec<u64> {
+        columns
+            .iter()
+            .filter_map(|column| column.downcast_ref::<gtk::Container>())
+            .flat_map(|column| column.children())
+            .filter_map(|child| {
+                self.buttons
+                    .iter()
+                    .find(|(_, button)| button.widget().upcast_ref::<gtk::Widget>() == &child)
+                    .map(|(id, _)| *id)
+            })
+            .collect()
+    }
+
     /// Moves a window in Niri to match where its button was dropped.
     #[tracing::instrument(level = "DEBUG", skip(self, filter))]
     async fn process_drop(&mut self, id: u64, filter: Arc<Mutex<output::Filter>>) {
+        // Until the drop is taken, snapshots are held, so the buttons are still where they were
+        // when the button was released.
+        let Some(target) = self.buttons.get(&id).and_then(Button::take_drop) else {
+            return;
+        };
+
         let actions = match &self.last_snapshot {
             Some(windows) => {
-                let order: Vec<reorder::Tile> = self
-                    .container
-                    .children()
-                    .iter()
-                    .filter_map(|column| column.downcast_ref::<gtk::Container>())
-                    .flat_map(|column| column.children())
-                    .filter_map(|child| {
-                        let (id, _) = self.buttons.iter().find(|(_, button)| {
-                            button.widget().upcast_ref::<gtk::Widget>() == &child
-                        })?;
-                        let window = windows.iter().find(|window| window.id == *id)?;
-                        Some(reorder::Tile {
-                            id: *id,
-                            workspace_id: window.workspace_id,
-                            pos: window.layout.pos_in_scrolling_layout,
-                        })
-                    })
-                    .collect();
-                reorder::plan(&order, id)
+                let tile = |window: &Window| reorder::Tile {
+                    id: window.id,
+                    workspace_id: window.workspace_id,
+                    pos: window.layout.pos_in_scrolling_layout,
+                };
+                let tiles = || windows.iter().map(tile).collect::<Vec<_>>();
+                let columns = self.container.children();
+
+                match target {
+                    DropTarget::Rearrange => {
+                        let order: Vec<_> = self
+                            .windows_in(&columns)
+                            .into_iter()
+                            .filter_map(|id| windows.iter().find(|window| window.id == id))
+                            .map(tile)
+                            .collect();
+                        reorder::plan(&order, id)
+                    }
+                    DropTarget::Stack(column) => {
+                        // Any window that's still in the column will do.
+                        let tiles = tiles();
+                        self.windows_in(&[column.upcast()])
+                            .into_iter()
+                            .find(|onto| tiles.iter().any(|tile| tile.id == *onto))
+                            .map(|onto| reorder::stack(&tiles, id, onto))
+                            .unwrap_or_default()
+                    }
+                    DropTarget::Unstack(index) => {
+                        let before = self.windows_in(&columns[..index.min(columns.len())]);
+                        reorder::unstack(&tiles(), id, &before)
+                    }
+                }
             }
             None => Vec::new(),
         };
@@ -532,27 +566,6 @@ impl Instance {
             } else {
                 self.process_window_snapshot(windows, filter).await;
             }
-        }
-    }
-}
-
-/// Identifies the taskbar column a window's button goes in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum ColumnKey {
-    /// A column in a workspace's scrolling layout.
-    Tiled { workspace_id: u64, column: usize },
-    /// Anything else, such as a floating window, gets a column to itself.
-    Own(u64),
-}
-
-impl ColumnKey {
-    fn of(window: &Window) -> Self {
-        match (window.workspace_id, window.layout.pos_in_scrolling_layout) {
-            (Some(workspace_id), Some((column, _))) => Self::Tiled {
-                workspace_id,
-                column,
-            },
-            _ => Self::Own(window.id),
         }
     }
 }
