@@ -1,0 +1,197 @@
+/* Outlines are drawn as shadows, because it's common for Waybar's style to remove all borders. */
+
+.niri-taskbar-start {
+  background: transparent;
+  margin: 0;
+  padding: 0 8px;
+  min-height: 0;
+}
+
+.niri-taskbar-start:hover,
+.niri-taskbar-start.open {
+  background: rgba(255, 255, 255, 0.3);
+}
+
+.niri-taskbar-start-menu {
+  background: linear-gradient(to bottom,
+    rgba(70, 92, 120, 0.94), rgba(30, 42, 60, 0.94) 40%, rgba(20, 28, 42, 0.94));
+  border-radius: 6px 6px 0 0;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.35);
+  color: white;
+  padding: 7px;
+}
+
+/* The programs, on the left. */
+
+.niri-taskbar-start-menu .programs {
+  background: white;
+  border-radius: 4px;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5);
+  color: #1a1a1a;
+}
+
+.niri-taskbar-start-menu .programs scrolledwindow,
+.niri-taskbar-start-menu .programs viewport,
+.niri-taskbar-start-menu .programs list {
+  background: transparent;
+  color: inherit;
+}
+
+.niri-taskbar-start-menu .programs scrolledwindow {
+  margin: 6px 6px 0;
+}
+
+.niri-taskbar-start-menu .programs label {
+  color: inherit;
+  text-shadow: none;
+}
+
+.niri-taskbar-start-menu row {
+  background: transparent;
+  border-radius: 3px;
+  color: inherit;
+  padding: 5px 8px;
+}
+
+.niri-taskbar-start-menu row.nested {
+  padding: 3px 8px 3px 28px;
+}
+
+.niri-taskbar-start-menu row.folder {
+  padding: 3px 8px;
+}
+
+.niri-taskbar-start-menu row.folder image {
+  color: #d9a326;
+}
+
+.niri-taskbar-start-menu row.heading {
+  color: #1e3c7b;
+  padding: 4px 6px;
+}
+
+.niri-taskbar-start-menu row.divider {
+  padding: 4px 6px;
+}
+
+.niri-taskbar-start-menu row.activatable:hover,
+.niri-taskbar-start-menu row:selected {
+  background: linear-gradient(to bottom, #f0f7fe, #d3e7fc);
+  box-shadow: inset 0 0 0 1px #a3c8ee;
+  color: #1a1a1a;
+}
+
+.niri-taskbar-start-menu .programs separator {
+  background: #d6e5f5;
+  min-height: 1px;
+}
+
+.niri-taskbar-start-menu .all-programs {
+  background: transparent;
+  border-radius: 3px;
+  box-shadow: inset 0 1px #d6e5f5;
+  color: inherit;
+  margin: 4px 12px;
+  padding: 7px 4px;
+}
+
+.niri-taskbar-start-menu .all-programs:hover {
+  background: linear-gradient(to bottom, #f0f7fe, #d3e7fc);
+}
+
+.niri-taskbar-start-menu entry {
+  background: white;
+  border-radius: 2px;
+  box-shadow: inset 0 0 0 1px #9ab0c8;
+  caret-color: #1a1a1a;
+  color: #1a1a1a;
+  margin: 4px 10px 10px;
+  min-height: 26px;
+  padding: 0 7px;
+}
+
+.niri-taskbar-start-menu entry image {
+  color: #5b7a99;
+}
+
+/* The places, on the right. */
+
+.niri-taskbar-start-menu .places {
+  margin-left: 7px;
+}
+
+.niri-taskbar-start-menu .picture {
+  background: rgba(255, 255, 255, 0.25);
+  border-radius: 5px;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.6);
+  margin: 4px 0 10px;
+  padding: 5px;
+}
+
+.niri-taskbar-start-menu .places button {
+  background: transparent;
+  border-radius: 3px;
+  color: white;
+  min-height: 0;
+  padding: 8px 10px;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.7);
+}
+
+.niri-taskbar-start-menu .places button label {
+  color: inherit;
+}
+
+.niri-taskbar-start-menu .places button:hover,
+.niri-taskbar-start-menu .places button:focus {
+  background: linear-gradient(to bottom,
+    rgba(255, 255, 255, 0.3), rgba(255, 255, 255, 0.12) 50%, rgba(255, 255, 255, 0.2));
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.35);
+}
+
+.niri-taskbar-start-menu .places separator {
+  background: rgba(255, 255, 255, 0.25);
+  margin: 0 8px;
+  min-height: 1px;
+}
+
+.niri-taskbar-start-menu .power {
+  margin: 0 4px 4px;
+}
+
+.niri-taskbar-start-menu .power button {
+  background: linear-gradient(to bottom,
+    rgba(255, 255, 255, 0.28), rgba(255, 255, 255, 0.1) 50%, rgba(255, 255, 255, 0.16));
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.35);
+  padding: 5px 10px;
+}
+
+.niri-taskbar-start-menu .power button:hover {
+  background: linear-gradient(to bottom,
+    rgba(255, 255, 255, 0.45), rgba(255, 255, 255, 0.22) 50%, rgba(255, 255, 255, 0.32));
+}
+
+/* The menu next to the shut down button. Gtk puts this beside the start menu, not inside it. */
+
+.niri-taskbar-power-options {
+  background: #f4f6f9;
+  border-radius: 4px;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+  color: #1a1a1a;
+  padding: 3px;
+}
+
+.niri-taskbar-power-options button {
+  background: transparent;
+  box-shadow: none;
+  color: #1a1a1a;
+  min-height: 0;
+  min-width: 90px;
+  padding: 5px 12px;
+  text-shadow: none;
+}
+
+.niri-taskbar-power-options button:hover,
+.niri-taskbar-power-options button:focus {
+  background: linear-gradient(to bottom, #f0f7fe, #d3e7fc);
+  box-shadow: inset 0 0 0 1px #a3c8ee;
+}

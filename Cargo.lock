@@ -973,6 +973,7 @@ dependencies = [
  "futures",
  "gdk",
  "itertools",
+ "libc",
  "linicon",
  "niri-ipc",
  "regex",

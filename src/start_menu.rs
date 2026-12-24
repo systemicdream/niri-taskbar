@@ -1,0 +1,878 @@
+//! A start menu in the style of Windows 7: programs and a search box on the left, places and the
+//! shut down button on the right.
+
+use std::{
+    cell::{Cell, RefCell},
+    path::{Path, PathBuf},
+    rc::{Rc, Weak},
+    time::Duration,
+};
+
+use apps::{App, Row, Usage};
+use layer::{Edge, LayerShell};
+use niri_ipc::Action;
+use waybar_cffi::gtk::{
+    self as gtk, Align, CssProvider, Orientation, PolicyType, ReliefStyle, StyleContext,
+    WindowType,
+    gdk::{self, keys::constants as key},
+    gdk_pixbuf::Pixbuf,
+    gio,
+    glib::{self, Propagation, UserDirectory},
+    pango::EllipsizeMode,
+    prelude::*,
+};
+
+use crate::{button::add_base_css, config::Link, output::Matcher, state::State};
+
+mod apps;
+mod layer;
+
+/// The size of the list of programs, in logical pixels.
+const LIST_SIZE: (i32, i32) = (270, 420);
+
+const PLACES_WIDTH: i32 = 160;
+
+const PICTURE_SIZE: i32 = 48;
+
+/// How long to wait after an application is installed or removed before looking at them again, since
+/// package managers tend to change a lot of files at once.
+const RELOAD_DELAY: Duration = Duration::from_secs(1);
+
+thread_local! {
+    /// Installs the base CSS, which users can then extend, once for every menu.
+    static CSS: () = {
+        let css = CssProvider::new();
+        if let Err(e) = css.load_from_data(include_bytes!("start_menu/style.css")) {
+            tracing::error!(%e, "CSS parse error");
+        }
+        if let Some(screen) = gdk::Screen::default() {
+            StyleContext::add_provider_for_screen(
+                &screen,
+                &css,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+    };
+}
+
+/// The start menu for one bar, along with its button.
+pub struct StartMenu(Rc<Inner>);
+
+struct Inner {
+    state: State,
+    layer: LayerShell,
+    /// The part of the bar that the module is in.
+    bar: gtk::Box,
+    button: Option<gtk::Button>,
+    window: gtk::Window,
+    search: gtk::SearchEntry,
+    list: gtk::ListBox,
+    scroll: gtk::ScrolledWindow,
+    all_programs: gtk::Button,
+    /// The arrow next to the shut down button.
+    power_options: gtk::MenuButton,
+    /// This is a popover because, unlike a menu, it's a part of the window: dismissing a menu leaves
+    /// Gtk waiting for a button release that never comes, and nothing can be clicked after that.
+    power_popover: gtk::Popover,
+    /// Invisible windows that cover every output while the menu is open, so that clicking outside
+    /// the menu closes it.
+    catchers: RefCell<Vec<gtk::Window>>,
+    apps: RefCell<Vec<App>>,
+    /// Whether applications have been installed or removed since they were loaded.
+    stale: Cell<bool>,
+    monitor: gio::AppInfoMonitor,
+    usage: RefCell<Usage>,
+    pinned: Vec<String>,
+    view: RefCell<View>,
+    /// What's in the list at the moment.
+    rows: RefCell<Vec<Row>>,
+}
+
+/// What to list when there's nothing in the search box.
+#[derive(Debug, Default)]
+enum View {
+    #[default]
+    Home,
+    /// All the programs, with these folders open.
+    All(Vec<&'static str>),
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        for catcher in self.catchers.take() {
+            // SAFETY: nothing else uses the catchers.
+            unsafe { catcher.destroy() };
+        }
+        // SAFETY: Gtk keeps its own reference to toplevel windows, and this was the last of ours.
+        unsafe { self.window.destroy() };
+    }
+}
+
+impl StartMenu {
+    /// Creates the menu, and adds its button to `bar` if there should be one.
+    pub fn new(state: &State, bar: &gtk::Box) -> Option<Self> {
+        let Some(layer) = LayerShell::load() else {
+            tracing::error!("cannot find gtk-layer-shell, so there won't be a start menu");
+            return None;
+        };
+        CSS.with(|()| ());
+
+        let config = state.config().start_menu();
+        let button = config.button.then(|| {
+            let button = gtk::Button::new();
+            button.set_relief(ReliefStyle::None);
+            button.set_image(Some(&icon(&config.icon, config.icon_size)));
+            button.set_always_show_image(true);
+            button.set_tooltip_text(Some("Start"));
+            button.style_context().add_class("niri-taskbar-start");
+            bar.add(&button);
+            button.show_all();
+            button
+        });
+
+        let window = gtk::Window::new(WindowType::Toplevel);
+        window.set_title("Start");
+        see_through(&window);
+        layer.init(&window, c"niri-taskbar-start-menu", true, false);
+
+        let menu = gtk::Box::new(Orientation::Horizontal, 0);
+        menu.style_context().add_class("niri-taskbar-start-menu");
+        window.add(&menu);
+
+        // The programs.
+        let programs = gtk::Box::new(Orientation::Vertical, 0);
+        programs.style_context().add_class("programs");
+        menu.pack_start(&programs, true, true, 0);
+
+        let list = gtk::ListBox::new();
+        list.set_activate_on_single_click(true);
+        let scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+        scroll.set_policy(PolicyType::Never, PolicyType::Automatic);
+        scroll.set_size_request(LIST_SIZE.0, LIST_SIZE.1);
+        scroll.add(&list);
+        programs.pack_start(&scroll, true, true, 0);
+
+        let all_programs = gtk::Button::new();
+        all_programs.set_relief(ReliefStyle::None);
+        all_programs.style_context().add_class("all-programs");
+        programs.pack_start(&all_programs, false, false, 0);
+
+        let search = gtk::SearchEntry::new();
+        search.set_placeholder_text(Some("Search programs"));
+        programs.pack_start(&search, false, false, 0);
+
+        let places = gtk::Box::new(Orientation::Vertical, 0);
+        places.style_context().add_class("places");
+        places.set_size_request(PLACES_WIDTH, -1);
+        menu.pack_start(&places, false, false, 0);
+        menu.show_all();
+
+        let power_options = gtk::MenuButton::new();
+        power_options.set_relief(ReliefStyle::None);
+        MenuButtonExt::set_direction(&power_options, gtk::ArrowType::Up);
+        let power_popover = gtk::Popover::new(Some(&power_options));
+        power_popover
+            .style_context()
+            .add_class("niri-taskbar-power-options");
+
+        let menu = Self(Rc::new(Inner {
+            state: state.clone(),
+            layer,
+            bar: bar.clone(),
+            button,
+            window,
+            search,
+            list,
+            scroll,
+            all_programs,
+            power_options,
+            power_popover,
+            catchers: RefCell::default(),
+            apps: RefCell::default(),
+            stale: Cell::new(true),
+            monitor: gio::AppInfoMonitor::get(),
+            usage: RefCell::default(),
+            pinned: config.pinned.clone().unwrap_or_else(apps::default_pinned),
+            view: RefCell::default(),
+            rows: RefCell::default(),
+        }));
+        menu.0.fill_places(&places);
+        menu.connect_handlers();
+        // Load the applications now, so that the menu is quick to open the first time.
+        let inner = Rc::downgrade(&menu.0);
+        glib::idle_add_local_once(move || {
+            if let Some(inner) = inner.upgrade() {
+                inner.reload();
+            }
+        });
+        Some(menu)
+    }
+
+    /// Closes the menu, or opens it if this bar is on the focused output.
+    ///
+    /// Waybar sends signals to the module on every bar, but only one of them should open its menu.
+    pub async fn toggle_if_focused(&self) {
+        if self.0.is_open() {
+            self.0.close();
+            return;
+        }
+
+        let niri = *self.0.state.niri();
+        let output = match gio::spawn_blocking(move || niri.focused_output()).await {
+            Ok(Ok(Some(output))) => output,
+            Ok(Ok(None)) => return,
+            Ok(Err(e)) => {
+                tracing::warn!(%e, "cannot get the focused output");
+                return;
+            }
+            Err(_) => {
+                tracing::error!("error received from gio while waiting for task");
+                return;
+            }
+        };
+        if self
+            .0
+            .gdk_monitor()
+            .is_some_and(|monitor| Matcher::new(&monitor, &output) == Matcher::all())
+        {
+            self.0.open();
+        }
+    }
+
+    fn connect_handlers(&self) {
+        let inner = &self.0;
+
+        if let Some(button) = &inner.button {
+            button.connect_clicked(inner.handler(|inner| {
+                if inner.is_open() {
+                    inner.close();
+                } else {
+                    inner.open();
+                }
+            }));
+        }
+
+        inner
+            .all_programs
+            .connect_clicked(inner.handler(|inner| inner.toggle_all_programs()));
+
+        inner
+            .search
+            .connect_changed(inner.handler(|inner| inner.fill_list()));
+        inner.search.connect_activate(inner.handler(|inner| {
+            if let Some(row) = inner.list.selected_row() {
+                inner.activate(row.index());
+            }
+        }));
+
+        let weak = Rc::downgrade(inner);
+        inner.list.connect_row_activated(move |_, row| {
+            // Activating a row can replace all of the rows, which Gtk isn't ready for yet.
+            let (weak, index) = (weak.clone(), row.index());
+            glib::idle_add_local_once(move || {
+                if let Some(inner) = weak.upgrade() {
+                    inner.activate(index);
+                }
+            });
+        });
+
+        let weak = Rc::downgrade(inner);
+        inner.window.connect_key_press_event(move |_, event| {
+            weak.upgrade()
+                .map_or(Propagation::Proceed, |inner| inner.key_pressed(event))
+        });
+
+        // The compositor can also close the window, such as when its output is unplugged.
+        let weak = Rc::downgrade(inner);
+        inner.window.connect_delete_event(move |_, _| {
+            if let Some(inner) = weak.upgrade() {
+                inner.close();
+            }
+            Propagation::Stop
+        });
+
+        let weak = Rc::downgrade(inner);
+        inner.monitor.connect_changed(move |_| {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            // If this was already set, there's already a timer.
+            if !inner.stale.replace(true) {
+                let weak = weak.clone();
+                glib::timeout_add_local_once(RELOAD_DELAY, move || {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.reload();
+                    }
+                });
+            }
+        });
+    }
+}
+
+impl Inner {
+    /// Wraps a function to use as a signal handler, without keeping the menu alive.
+    fn handler<T>(self: &Rc<Self>, f: impl Fn(&Rc<Self>) + 'static) -> impl Fn(&T) + 'static {
+        let weak: Weak<Self> = Rc::downgrade(self);
+        move |_| {
+            if let Some(inner) = weak.upgrade() {
+                f(&inner);
+            }
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.window.get_visible()
+    }
+
+    fn bar_window(&self) -> Option<gtk::Window> {
+        self.bar.toplevel()?.downcast().ok()
+    }
+
+    /// Returns the monitor that the bar is on.
+    fn gdk_monitor(&self) -> Option<gdk::Monitor> {
+        let window = self.bar.window()?;
+        window.display().monitor_at_window(&window)
+    }
+
+    fn open(self: &Rc<Self>) {
+        let (Some(bar), Some(monitor)) = (self.bar_window(), self.gdk_monitor()) else {
+            tracing::warn!("cannot find the bar to open the start menu next to");
+            return;
+        };
+
+        self.reload();
+        self.usage.replace(Usage::load());
+        self.view.replace(View::Home);
+        self.search.set_text("");
+        self.fill_list();
+        self.search.grab_focus();
+
+        self.layer.set_monitor(&self.window, &monitor);
+        self.place(&bar, &monitor);
+
+        // These have to be opened first, so that they're below the menu.
+        self.open_catchers();
+        self.window.show();
+        if let Some(button) = &self.button {
+            button.style_context().add_class("open");
+        }
+    }
+
+    /// Puts the menu against the bar, lined up with the start button.
+    fn place(&self, bar: &gtk::Window, monitor: &gdk::Monitor) {
+        let anchored = |edge| self.layer.is_anchored(bar, edge);
+        let vertical = anchored(Edge::Top) && anchored(Edge::Bottom);
+        let (x, y) = self
+            .button
+            .as_ref()
+            .and_then(|button| button.translate_coordinates(bar, 0, 0))
+            .unwrap_or_default();
+
+        let (_, size) = self.window.preferred_size();
+        let area = monitor.geometry();
+        let edges = if vertical {
+            let side = if anchored(Edge::Left) {
+                Edge::Left
+            } else {
+                Edge::Right
+            };
+            let y = y.min(area.height() - size.height).max(0);
+            [(side, 0), (Edge::Top, y)]
+        } else {
+            let side = if anchored(Edge::Bottom) {
+                Edge::Bottom
+            } else {
+                Edge::Top
+            };
+            let x = x.min(area.width() - size.width).max(0);
+            [(side, 0), (Edge::Left, x)]
+        };
+        self.layer.anchor(&self.window, &edges);
+    }
+
+    fn open_catchers(self: &Rc<Self>) {
+        let display = self.window.display();
+        let catchers = (0..display.n_monitors())
+            .filter_map(|n| display.monitor(n))
+            .map(|monitor| {
+                let catcher = gtk::Window::new(WindowType::Toplevel);
+                see_through(&catcher);
+                self.layer
+                    .init(&catcher, c"niri-taskbar-start-menu-outside", false, true);
+                self.layer.set_monitor(&catcher, &monitor);
+                self.layer.anchor(
+                    &catcher,
+                    &[
+                        (Edge::Left, 0),
+                        (Edge::Right, 0),
+                        (Edge::Top, 0),
+                        (Edge::Bottom, 0),
+                    ],
+                );
+                catcher.add_events(
+                    gdk::EventMask::BUTTON_PRESS_MASK | gdk::EventMask::BUTTON_RELEASE_MASK,
+                );
+                let weak = Rc::downgrade(self);
+                // If the window went away before the button was released, Gtk would keep waiting for
+                // the release, and nothing in the bar could be clicked.
+                catcher.connect_button_release_event(move |_, _| {
+                    // This destroys the window that the event is for, so do it afterwards.
+                    let weak = weak.clone();
+                    glib::idle_add_local_once(move || {
+                        if let Some(inner) = weak.upgrade() {
+                            inner.close();
+                        }
+                    });
+                    Propagation::Stop
+                });
+                catcher.show();
+                catcher
+            })
+            .collect();
+        self.catchers.replace(catchers);
+    }
+
+    fn close(&self) {
+        self.power_popover.hide();
+        self.window.hide();
+        for catcher in self.catchers.take() {
+            // SAFETY: nothing else uses the catchers.
+            unsafe { catcher.destroy() };
+        }
+        if let Some(button) = &self.button {
+            button.style_context().remove_class("open");
+        }
+    }
+
+    /// Loads the applications again, if they've changed.
+    fn reload(&self) {
+        if self.stale.replace(false) {
+            self.apps.replace(apps::load());
+            // The list refers to the old applications.
+            self.fill_list();
+        }
+    }
+
+    fn toggle_all_programs(&self) {
+        let view = match *self.view.borrow() {
+            View::Home => View::All(Vec::new()),
+            View::All(_) => View::Home,
+        };
+        self.view.replace(view);
+        self.fill_list();
+        self.search.grab_focus();
+    }
+
+    /// Lists whatever should be listed at the moment.
+    fn fill_list(&self) {
+        let apps = self.apps.borrow();
+        let query = self.search.text();
+        let searching = !query.trim().is_empty();
+        let rows = if searching {
+            apps::search(&apps, &self.usage.borrow(), &query)
+        } else {
+            match &*self.view.borrow() {
+                View::Home => apps::home(&apps, &self.pinned, &self.usage.borrow()),
+                View::All(open) => apps::all(&apps, open),
+            }
+        };
+
+        for child in self.list.children() {
+            self.list.remove(&child);
+        }
+        for row in &rows {
+            self.list.add(&row_widget(&apps, row));
+        }
+        self.list.show_all();
+
+        // Pressing enter launches the best match.
+        let first = rows.iter().position(|row| matches!(row, Row::App { .. }));
+        if let (true, Some(first)) = (searching, first) {
+            self.list
+                .select_row(self.list.row_at_index(first as i32).as_ref());
+        }
+        self.rows.replace(rows);
+
+        // This isn't useful during a search, but hiding it would change the size of the menu.
+        self.all_programs.set_sensitive(!searching);
+        self.all_programs
+            .set_opacity(if searching { 0.0 } else { 1.0 });
+        self.all_programs.set_label(match *self.view.borrow() {
+            View::Home => "▸  All Programs",
+            View::All(_) => "◂  Back",
+        });
+        align_label(&self.all_programs);
+    }
+
+    fn activate(&self, index: i32) {
+        let row = usize::try_from(index)
+            .ok()
+            .and_then(|index| self.rows.borrow().get(index).cloned());
+        match row {
+            Some(Row::App { index, .. }) => {
+                let command = self.apps.borrow().get(index).map(|app| {
+                    Usage::record(&app.id);
+                    ["gio".into(), "launch".into(), path_string(&app.path)]
+                });
+                if let Some(command) = command {
+                    self.spawn(command.into());
+                }
+            }
+            Some(Row::Folder { name, .. }) => {
+                if let View::All(open) = &mut *self.view.borrow_mut() {
+                    if open.contains(&name) {
+                        open.retain(|folder| *folder != name);
+                    } else {
+                        open.push(name);
+                    }
+                }
+                let position = self.scroll.vadjustment().value();
+                self.fill_list();
+                self.select(index);
+                self.scroll.vadjustment().set_value(position);
+            }
+            Some(Row::Heading(_) | Row::Separator) | None => {}
+        }
+    }
+
+    /// Closes the menu and runs a command.
+    ///
+    /// Niri runs it instead of us, so that it doesn't end up as a part of Waybar: that could, for
+    /// instance, take every application down with it when it's restarted.
+    fn spawn(&self, command: Vec<String>) {
+        self.close();
+
+        let niri = *self.state.niri();
+        glib::spawn_future_local(async move {
+            let action = Action::Spawn { command };
+            match gio::spawn_blocking(move || niri.perform(vec![action])).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!(%e, "error running command"),
+                Err(_) => tracing::error!("error received from gio while waiting for task"),
+            }
+        });
+    }
+
+    fn key_pressed(&self, event: &gdk::EventKey) -> Propagation {
+        match event.keyval() {
+            // The popover handles its own keys.
+            _ if self.power_popover.get_visible() => Propagation::Proceed,
+            key::Escape => {
+                let home = matches!(*self.view.borrow(), View::Home);
+                if home && self.search.text().is_empty() {
+                    self.close();
+                } else {
+                    self.view.replace(View::Home);
+                    self.search.set_text("");
+                    self.fill_list();
+                    self.search.grab_focus();
+                }
+                Propagation::Stop
+            }
+            key::Down | key::KP_Down if self.search.has_focus() => {
+                self.move_selection(1);
+                Propagation::Stop
+            }
+            key::Up | key::KP_Up if self.search.has_focus() => {
+                self.move_selection(-1);
+                Propagation::Stop
+            }
+            _ => Propagation::Proceed,
+        }
+    }
+
+    /// Selects the next row in the given direction that can be, wrapping around at the ends.
+    fn move_selection(&self, step: i32) {
+        let next = next_row(
+            &self.rows.borrow(),
+            self.list.selected_row().map(|row| row.index()),
+            step,
+        );
+        if let Some(next) = next {
+            self.select(next);
+        }
+    }
+
+    /// Selects a row, and scrolls to it.
+    ///
+    /// The search box keeps the keyboard focus, so Gtk doesn't do the scrolling for us.
+    fn select(&self, index: i32) {
+        let Some(row) = self.list.row_at_index(index) else {
+            return;
+        };
+        self.list.select_row(Some(&row));
+        let area = row.allocation();
+        self.scroll
+            .vadjustment()
+            .clamp_page(area.y().into(), (area.y() + area.height()).into());
+    }
+
+    /// Fills in the right hand side.
+    fn fill_places(self: &Rc<Self>, places: &gtk::Box) {
+        let config = self.state.config().start_menu();
+
+        let picture = user_picture(places.scale_factor());
+        picture.style_context().add_class("picture");
+        picture.set_halign(Align::Center);
+        places.pack_start(&picture, false, false, 0);
+
+        let home = glib::home_dir();
+        let name = Some(glib::real_name())
+            .filter(|name| !name.is_empty() && name != "Unknown")
+            .unwrap_or_else(glib::user_name);
+        let name = name.to_string_lossy();
+        self.add_place(places, &name, vec!["xdg-open".into(), path_string(&home)]);
+        for (name, directory) in [
+            ("Documents", UserDirectory::Documents),
+            ("Pictures", UserDirectory::Pictures),
+            ("Music", UserDirectory::Music),
+            ("Videos", UserDirectory::Videos),
+            ("Downloads", UserDirectory::Downloads),
+        ] {
+            // Directories that are turned off are set to the home directory.
+            if let Some(path) = glib::user_special_dir(directory).filter(|path| *path != home) {
+                self.add_place(places, name, vec!["xdg-open".into(), path_string(&path)]);
+            }
+        }
+
+        // CSS margins would count towards the separator's height, and hide it.
+        let divider = separator();
+        divider.set_margin_top(4);
+        divider.set_margin_bottom(4);
+        places.pack_start(&divider, false, false, 0);
+        self.add_place(places, "Computer", vec!["xdg-open".into(), "/".into()]);
+        let settings = ["systemsettings.desktop", "org.gnome.Settings.desktop"]
+            .into_iter()
+            .find_map(gio::DesktopAppInfo::new)
+            .and_then(|info| info.filename());
+        if let Some(path) = settings {
+            self.add_place(
+                places,
+                "Control Panel",
+                vec!["gio".into(), "launch".into(), path_string(&path)],
+            );
+        }
+        for Link {
+            name,
+            command,
+            icon: icon_name,
+        } in &config.links
+        {
+            let button = self.add_place(places, name, shell(command));
+            if let Some(name) = icon_name {
+                button.set_image(Some(&icon(name, 16)));
+                button.set_always_show_image(true);
+            }
+        }
+
+        let power = gtk::Box::new(Orientation::Horizontal, 0);
+        power.style_context().add_class("power");
+        places.pack_end(&power, false, false, 0);
+
+        let commands = &config.power;
+        let shut_down = self.place_button("Shut down", shell(&commands.shut_down));
+        power.pack_start(&shut_down, true, true, 0);
+
+        let options = gtk::Box::new(Orientation::Vertical, 0);
+        for (name, command) in [
+            ("Log off", &commands.log_off),
+            ("Lock", &commands.lock),
+            ("Restart", &commands.restart),
+            ("Sleep", &commands.sleep),
+        ] {
+            let button = self.place_button(name, shell(command));
+            options.pack_start(&button, false, false, 0);
+        }
+        options.show_all();
+        let more = &self.power_options;
+        self.power_popover.add(&options);
+        more.set_popover(Some(&self.power_popover));
+        power.pack_start(more, false, false, 0);
+
+        places.show_all();
+    }
+
+    fn add_place(
+        self: &Rc<Self>,
+        places: &gtk::Box,
+        name: &str,
+        command: Vec<String>,
+    ) -> gtk::Button {
+        let button = self.place_button(name, command);
+        places.pack_start(&button, false, false, 0);
+        button
+    }
+
+    /// Creates a button that runs a command.
+    fn place_button(self: &Rc<Self>, name: &str, command: Vec<String>) -> gtk::Button {
+        let button = gtk::Button::with_label(name);
+        button.set_relief(ReliefStyle::None);
+        align_label(&button);
+        button.connect_clicked(self.handler(move |inner| inner.spawn(command.clone())));
+        button
+    }
+}
+
+/// Finds the next application or folder after the selected row, wrapping around at the ends.
+fn next_row(rows: &[Row], selected: Option<i32>, step: i32) -> Option<i32> {
+    let len = rows.len() as i32;
+    let start = selected.unwrap_or(if step > 0 { -1 } else { len });
+    (1..=len)
+        .map(|n| (start + n * step).rem_euclid(len))
+        .find(|index| matches!(rows[*index as usize], Row::App { .. } | Row::Folder { .. }))
+}
+
+fn row_widget(apps: &[App], row: &Row) -> gtk::ListBoxRow {
+    let widget = gtk::ListBoxRow::new();
+    // The search box keeps the keyboard focus.
+    widget.set_can_focus(false);
+
+    let contents = gtk::Box::new(Orientation::Horizontal, 8);
+    let label = |text: &str| {
+        let label = gtk::Label::new(Some(text));
+        label.set_xalign(0.0);
+        label.set_ellipsize(EllipsizeMode::End);
+        label
+    };
+    match row {
+        Row::App { index, nested } => {
+            let app = &apps[*index];
+            let image = match &app.icon {
+                Some(icon) => gtk::Image::from_gicon(icon, gtk::IconSize::LargeToolbar),
+                None => gtk::Image::from_icon_name(
+                    Some("application-x-executable"),
+                    gtk::IconSize::LargeToolbar,
+                ),
+            };
+            // Applications can have any size of icon, unless they're told otherwise.
+            image.set_pixel_size(if *nested { 16 } else { 24 });
+            contents.add(&image);
+            contents.add(&label(&app.name));
+            widget.set_tooltip_text(app.description.as_deref());
+            if *nested {
+                widget.style_context().add_class("nested");
+            }
+        }
+        Row::Folder { name, open } => {
+            // Themes for dark backgrounds can have small icons that don't show up on a light one, but
+            // symbolic icons get their colour from the CSS.
+            let icon = if *open {
+                "folder-open-symbolic"
+            } else {
+                "folder-symbolic"
+            };
+            let image = gtk::Image::from_icon_name(Some(icon), gtk::IconSize::Menu);
+            image.set_pixel_size(16);
+            contents.add(&image);
+            contents.add(&label(name));
+            widget.style_context().add_class("folder");
+        }
+        Row::Heading(text) => {
+            contents.add(&label(text));
+            widget.style_context().add_class("heading");
+        }
+        Row::Separator => {
+            let separator = separator();
+            contents.pack_start(&separator, true, true, 0);
+            widget.style_context().add_class("divider");
+        }
+    }
+    if matches!(row, Row::Heading(_) | Row::Separator) {
+        widget.set_activatable(false);
+        widget.set_selectable(false);
+    }
+    widget.add(&contents);
+    widget
+}
+
+/// Creates a separator that can be seen even if Waybar's style removes minimum heights.
+fn separator() -> gtk::Separator {
+    let separator = gtk::Separator::new(Orientation::Horizontal);
+    separator.set_size_request(-1, 1);
+    separator
+}
+
+/// Puts a button's label at the start of the button, and lets it be cut short.
+fn align_label(button: &gtk::Button) {
+    if let Some(label) = button
+        .child()
+        .and_then(|child| child.downcast::<gtk::Label>().ok())
+    {
+        label.set_xalign(0.0);
+        label.set_ellipsize(EllipsizeMode::End);
+    }
+}
+
+/// Loads an icon from the icon theme, or a file if the name is an absolute path.
+fn icon(name: &str, size: i32) -> gtk::Image {
+    let image = if Path::new(name).is_absolute() {
+        let icon = gio::FileIcon::new(&gio::File::for_path(name));
+        gtk::Image::from_gicon(&icon, gtk::IconSize::Button)
+    } else {
+        gtk::Image::from_icon_name(Some(name), gtk::IconSize::Button)
+    };
+    image.set_pixel_size(size);
+    image
+}
+
+/// Loads the picture that the user has chosen for their account, if there is one.
+fn user_picture(scale: i32) -> gtk::Image {
+    let home = glib::home_dir();
+    let size = PICTURE_SIZE * scale;
+    [
+        PathBuf::from("/var/lib/AccountsService/icons").join(glib::user_name()),
+        home.join(".face"),
+        home.join(".face.icon"),
+    ]
+    .into_iter()
+    .filter(|path| path.exists())
+    .find_map(|path| Pixbuf::from_file_at_size(path, size, size).ok())
+    .and_then(|picture| picture.create_surface(scale, None::<&gdk::Window>))
+    .map(|surface| gtk::Image::from_surface(Some(&surface)))
+    .unwrap_or_else(|| icon("avatar-default", PICTURE_SIZE))
+}
+
+/// Makes a window's own background transparent.
+fn see_through(window: &gtk::Window) {
+    window.style_context().add_class("niri-taskbar-popup");
+    add_base_css(window);
+    window.set_visual(
+        WidgetExt::screen(window)
+            .and_then(|screen| screen.rgba_visual())
+            .as_ref(),
+    );
+}
+
+fn shell(command: &str) -> Vec<String> {
+    vec!["sh".into(), "-c".into(), command.into()]
+}
+
+fn path_string(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_skips_headings_and_wraps() {
+        let app = |index| Row::App {
+            index,
+            nested: false,
+        };
+        let rows = [
+            Row::Heading("Programs".into()),
+            app(0),
+            Row::Separator,
+            app(1),
+        ];
+        assert_eq!(next_row(&rows, None, 1), Some(1));
+        assert_eq!(next_row(&rows, None, -1), Some(3));
+        assert_eq!(next_row(&rows, Some(1), 1), Some(3));
+        assert_eq!(next_row(&rows, Some(3), 1), Some(1));
+        assert_eq!(next_row(&rows, Some(1), -1), Some(3));
+        assert_eq!(next_row(&rows[..1], None, 1), None);
+        assert_eq!(next_row(&[], None, 1), None);
+    }
+}

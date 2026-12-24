@@ -15,6 +15,8 @@ pub struct Config {
     previews: Previews,
     #[serde(default)]
     show_all_outputs: bool,
+    #[serde(default)]
+    start_menu: StartMenu,
 }
 
 #[derive(Debug, Deserialize)]
@@ -49,6 +51,72 @@ pub struct Previews {
 impl Default for Previews {
     fn default() -> Self {
         Self { enabled: true }
+    }
+}
+
+/// The start menu, which is off unless it's asked for.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct StartMenu {
+    pub enabled: bool,
+    /// Whether to show a start button. Without one, the menu can only be opened by a signal.
+    pub button: bool,
+    /// The start button's icon: either a name from the icon theme, or an absolute path.
+    pub icon: String,
+    pub icon_size: i32,
+    /// Toggles the menu when Waybar gets `SIGRTMIN` plus this number.
+    pub signal: Option<i32>,
+    /// The desktop entries to pin, or `None` for the default browser and file manager.
+    pub pinned: Option<Vec<String>>,
+    /// Extra links for the right hand side.
+    pub links: Vec<Link>,
+    pub power: Power,
+}
+
+impl Default for StartMenu {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            button: true,
+            icon: "start-here".into(),
+            icon_size: 24,
+            signal: None,
+            pinned: None,
+            links: Vec::new(),
+            power: Power::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Link {
+    pub name: String,
+    /// A shell command.
+    pub command: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+}
+
+/// The shell commands behind the shut down button and its menu.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct Power {
+    pub shut_down: String,
+    pub log_off: String,
+    pub lock: String,
+    pub restart: String,
+    pub sleep: String,
+}
+
+impl Default for Power {
+    fn default() -> Self {
+        Self {
+            shut_down: "systemctl poweroff".into(),
+            log_off: "niri msg action quit --skip-confirmation".into(),
+            lock: "loginctl lock-session".into(),
+            restart: "systemctl reboot".into(),
+            sleep: "systemctl suspend".into(),
+        }
     }
 }
 
@@ -117,6 +185,10 @@ impl Config {
 
     pub fn show_all_outputs(&self) -> bool {
         self.show_all_outputs
+    }
+
+    pub fn start_menu(&self) -> &StartMenu {
+        &self.start_menu
     }
 }
 

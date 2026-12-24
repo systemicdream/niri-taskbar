@@ -94,6 +94,8 @@ pub enum Event {
     OutputsChanged,
     /// The button for the window with this ID was dragged somewhere new.
     WindowDropped(u64),
+    /// Waybar got the signal that opens or closes the start menu.
+    ToggleStartMenu,
 }
 
 async fn ui_stream(tx: Sender<Event>, ui: Receiver<Event>) {

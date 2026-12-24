@@ -186,6 +186,94 @@ it isn't inside `.niri-taskbar`:
 }
 ```
 
+### Start menu
+
+You can add a start menu in the style of Windows 7, which is off by default:
+
+```jsonc
+{
+  "cffi/niri-taskbar": {
+    // other settings
+    "start_menu": {
+      "enabled": true,
+    },
+  },
+}
+```
+
+This adds a start button before the taskbar. The menu lists your pinned
+applications, followed by the ones you launch from it the most, with the rest under
+"All Programs". Typing searches for applications: the arrow keys choose one, Enter
+launches it, and Escape goes back or closes the menu.
+
+These are all of the options:
+
+```jsonc
+"start_menu": {
+  "enabled": true, // default: false
+  // Whether to show the start button.
+  "button": true,
+  // An icon name, or the absolute path of an image.
+  "icon": "start-here",
+  "icon_size": 24,
+  // Desktop entries to pin. Default: your default browser and file manager.
+  "pinned": ["firefox", "org.gnome.Nautilus"],
+  // Extra links for the right hand side. The icon is optional. Default: none.
+  "links": [
+    { "name": "Terminal", "command": "alacritty", "icon": "utilities-terminal" },
+  ],
+  // The shell commands for the shut down button, and the menu next to it. These are
+  // the defaults.
+  "power": {
+    "shut_down": "systemctl poweroff",
+    "log_off": "niri msg action quit --skip-confirmation",
+    "lock": "loginctl lock-session",
+    "restart": "systemctl reboot",
+    "sleep": "systemctl suspend",
+  },
+  // Toggles the menu on the focused output when Waybar gets SIGRTMIN+9. Default:
+  // none.
+  "signal": 9,
+}
+```
+
+Note that, as in Windows 7, the shut down button doesn't ask for confirmation.
+
+With `signal` set, you can open the menu with a key binding in Niri:
+
+```kdl
+binds {
+    Mod+S { spawn "pkill" "-RTMIN+9" "-x" "waybar"; }
+}
+```
+
+The same command can open it from another module, such as your own start button. In
+that case, set `button` to `false`, and the menu will open in the corner of the
+screen.
+
+The start button has the `niri-taskbar-start` class, plus `open` while the menu is
+open. The menu has the `niri-taskbar-start-menu` class, with its left and right
+sides in `.programs` and `.places`. The popover next to the shut down button is
+separate, with the `niri-taskbar-power-options` class. Like previews, the menu is in
+a window of its own:
+
+```css
+.niri-taskbar-start-menu {
+  background: rgba(60, 20, 60, 0.9);
+}
+```
+
+It also has its own layer surface, so you can have Niri blur what's behind it:
+
+```kdl
+layer-rule {
+    match namespace="^niri-taskbar-start-menu$"
+    background-effect {
+        blur true
+    }
+}
+```
+
 ### Multiple outputs
 
 By default, the taskbar will only show applications running on the active

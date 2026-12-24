@@ -12,6 +12,7 @@ use niri::{Snapshot, Window};
 use notify::EnrichedNotification;
 use output::Matcher;
 use process::Process;
+use start_menu::StartMenu;
 use state::{Event, State};
 use tracing_subscriber::{EnvFilter, fmt::format::FmtSpan};
 use waybar_cffi::{
@@ -36,6 +37,7 @@ mod output;
 mod preview;
 mod process;
 mod reorder;
+mod start_menu;
 mod state;
 
 static TRACING: LazyLock<()> = LazyLock::new(|| {
@@ -48,7 +50,9 @@ static TRACING: LazyLock<()> = LazyLock::new(|| {
     }
 });
 
-struct TaskbarModule {}
+struct TaskbarModule {
+    state: State,
+}
 
 impl Module for TaskbarModule {
     type Config = Config;
@@ -57,8 +61,10 @@ impl Module for TaskbarModule {
         // Ensure tracing-subscriber is initialised.
         *TRACING;
 
-        let module = Self {};
         let state = State::new(config);
+        let module = Self {
+            state: state.clone(),
+        };
 
         let context = MainContext::default();
         if let Err(e) = context.block_on(init(info, state)) {
@@ -66,6 +72,17 @@ impl Module for TaskbarModule {
         }
 
         module
+    }
+
+    fn refresh(&mut self, signal: i32) {
+        let config = self.state.config().start_menu();
+        if config.enabled
+            && config
+                .signal
+                .is_some_and(|wanted| signal == libc::SIGRTMIN() + wanted)
+        {
+            self.state.send_event(Event::ToggleStartMenu);
+        }
     }
 }
 
@@ -82,11 +99,23 @@ async fn init(info: &waybar_cffi::InitInfo, state: State) -> Result<(), Error> {
     let overlay = gtk::Overlay::new();
     overlay.add(&container);
     overlay.show();
-    root.add(&overlay);
+
+    let start_menu = if state.config().start_menu().enabled {
+        // The start button can't go in the taskbar's own box, where everything is a column.
+        let outer = gtk::Box::new(Orientation::Horizontal, 0);
+        let start_menu = StartMenu::new(&state, &outer);
+        outer.add(&overlay);
+        outer.show();
+        root.add(&outer);
+        start_menu
+    } else {
+        root.add(&overlay);
+        None
+    };
 
     // We need to spawn a task to receive the window snapshots and update the container.
     let context = MainContext::default();
-    context.spawn_local(async move { Instance::new(state, container).task().await });
+    context.spawn_local(async move { Instance::new(state, container, start_menu).task().await });
 
     Ok(())
 }
@@ -96,16 +125,18 @@ struct Instance {
     columns: Columns,
     container: gtk::Box,
     last_snapshot: Option<Snapshot>,
+    start_menu: Option<StartMenu>,
     state: State,
 }
 
 impl Instance {
-    pub fn new(state: State, container: gtk::Box) -> Self {
+    pub fn new(state: State, container: gtk::Box, start_menu: Option<StartMenu>) -> Self {
         Self {
             buttons: Default::default(),
             columns: Default::default(),
             container,
             last_snapshot: None,
+            start_menu,
             state,
         }
     }
@@ -126,6 +157,11 @@ impl Instance {
                         .await
                 }
                 Event::WindowDropped(id) => self.process_drop(id, output_filter.clone()).await,
+                Event::ToggleStartMenu => {
+                    if let Some(start_menu) = &self.start_menu {
+                        start_menu.toggle_if_focused().await;
+                    }
+                }
                 Event::OutputsChanged => {
                     let current = output_filter.lock().expect("output filter lock").clone();
                     let new_filter = self.build_output_filter(current).await;

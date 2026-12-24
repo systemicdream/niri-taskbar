@@ -45,6 +45,12 @@ impl Niri {
         reply::typed!(Outputs, reply)
     }
 
+    /// Returns the focused output, if there is one.
+    pub fn focused_output(&self) -> Result<Option<Output>, Error> {
+        let reply = request(Request::FocusedOutput)?;
+        reply::typed!(FocusedOutput, reply)
+    }
+
     /// Returns a stream of window snapshots.
     pub fn window_stream(&self) -> WindowStream {
         WindowStream::new()
