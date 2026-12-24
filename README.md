@@ -1,5 +1,9 @@
 # Niri Taskbar (for Waybar)
 
+> [!NOTE]
+> This is a personal fork of [LawnGnome/niri-taskbar][upstream], with changes made to
+> suit my own setup. Most people will want the [original project][upstream] instead.
+
 This provides a [Waybar][waybar] taskbar for [Niri][niri].
 
 The main shift from the builtin `wlr/taskbar` module is that each taskbar only
@@ -263,4 +267,5 @@ demonstrated above, you could add a border highlight like so:
 [cffi]: https://github.com/Alexays/Waybar/wiki/Module:-CFFI
 [niri]: https://github.com/YaLTeR/niri
 [style]: https://github.com/Alexays/Waybar/wiki/Styling
+[upstream]: https://github.com/LawnGnome/niri-taskbar
 [waybar]: https://github.com/Alexays/Waybar
