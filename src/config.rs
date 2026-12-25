@@ -71,6 +71,7 @@ pub struct StartMenu {
     /// Extra links for the right hand side.
     pub links: Vec<Link>,
     pub power: Power,
+    pub files: Files,
 }
 
 impl Default for StartMenu {
@@ -84,6 +85,33 @@ impl Default for StartMenu {
             pinned: None,
             links: Vec::new(),
             power: Power::default(),
+            files: Files::default(),
+        }
+    }
+}
+
+/// Searching for files in the start menu.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct Files {
+    pub enabled: bool,
+    /// Where to look, where `~` is the home directory.
+    pub directories: Vec<String>,
+    /// What to leave out: either names, or paths if they have a slash.
+    pub exclude: Vec<String>,
+    pub max_results: usize,
+    /// Whether to show what's in files instead of an icon, where possible.
+    pub thumbnails: bool,
+}
+
+impl Default for Files {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            directories: vec!["~".into()],
+            exclude: Vec::new(),
+            max_results: 10,
+            thumbnails: true,
         }
     }
 }

@@ -65,6 +65,15 @@
   color: #d9a326;
 }
 
+.niri-taskbar-start-menu row.file {
+  padding: 3px 8px;
+}
+
+.niri-taskbar-start-menu .programs row.file .location {
+  color: #6b7785;
+  font-size: 85%;
+}
+
 .niri-taskbar-start-menu row.heading {
   color: #1e3c7b;
   padding: 4px 6px;

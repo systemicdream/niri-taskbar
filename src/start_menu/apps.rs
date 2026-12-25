@@ -13,6 +13,8 @@ use waybar_cffi::gtk::{
     prelude::AppInfoExt,
 };
 
+use super::{files::File, starts_word};
+
 /// How many applications to list before anything has been searched for.
 const HOME_ROWS: usize = 10;
 
@@ -116,6 +118,7 @@ pub enum Row {
         name: &'static str,
         open: bool,
     },
+    File(File),
     Heading(String),
     Separator,
 }
@@ -173,7 +176,8 @@ pub fn all(apps: &[App], open: &[&'static str]) -> Vec<Row> {
     rows
 }
 
-/// Lists the applications that match every word in the query, with the best matches first.
+/// Lists the applications that match every word in the query, with the best matches first. There
+/// aren't any rows if nothing matches.
 pub fn search(apps: &[App], usage: &Usage, query: &str) -> Vec<Row> {
     let query = query.trim().to_lowercase();
     let matches: Vec<usize> = apps
@@ -186,7 +190,7 @@ pub fn search(apps: &[App], usage: &Usage, query: &str) -> Vec<Row> {
         .collect();
 
     if matches.is_empty() {
-        return vec![Row::Heading("No items match your search.".into())];
+        return Vec::new();
     }
     let heading = Row::Heading(format!("Programs ({})", matches.len()));
     std::iter::once(heading)
@@ -205,10 +209,6 @@ fn rank(app: &App, query: &str) -> Option<u8> {
     }
 
     let words = || query.split_whitespace();
-    let starts_word = |text: &str, prefix: &str| {
-        text.split(|c: char| !c.is_alphanumeric())
-            .any(|word| word.starts_with(prefix))
-    };
     if words().all(|word| starts_word(&name, word)) {
         Some(1)
     } else if words().all(|word| name.contains(word)) {
@@ -323,6 +323,7 @@ mod tests {
                 Row::Folder { name, .. } => format!("[{name}]"),
                 Row::Heading(text) => text.clone(),
                 Row::Separator => "-".into(),
+                Row::File(file) => file.path.clone(),
             })
             .collect()
     }
@@ -352,7 +353,7 @@ mod tests {
         let rows = search(&apps, &usage, "browser fire");
         assert_eq!(names(&apps, &rows), ["Programs (1)", "Firefox"]);
         let rows = search(&apps, &usage, "browser code");
-        assert_eq!(names(&apps, &rows), ["No items match your search."]);
+        assert!(rows.is_empty());
     }
 
     #[test]

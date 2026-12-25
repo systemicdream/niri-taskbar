@@ -203,8 +203,17 @@ You can add a start menu in the style of Windows 7, which is off by default:
 
 This adds a start button before the taskbar. The menu lists your pinned
 applications, followed by the ones you launch from it the most, with the rest under
-"All Programs". Typing searches for applications: the arrow keys choose one, Enter
-launches it, and Escape goes back or closes the menu.
+"All Programs". Typing searches for applications and files: the arrow keys choose
+one, Enter opens it, Ctrl+Enter opens the folder that a file is in, and Escape goes
+back or closes the menu.
+
+Files are searched for by name, in your home directory by default. There's no index to
+set up: the menu looks for files whenever it's opened, and remembers their names. It
+leaves out hidden files, and ones that are ignored by Git or an `.ignore` file.
+
+Each file has its location below its name, which you can style with the `.location`
+class. Images have thumbnails. So do other files, such as videos, if your file manager or
+another application has already saved one.
 
 These are all of the options:
 
@@ -230,6 +239,18 @@ These are all of the options:
     "lock": "loginctl lock-session",
     "restart": "systemctl reboot",
     "sleep": "systemctl suspend",
+  },
+  // Searching for files.
+  "files": {
+    "enabled": true,
+    // Where to look.
+    "directories": ["~"],
+    // Names to leave out wherever they are, or paths if they have a slash, such as
+    // ["node_modules", "~/Games"]. Default: none.
+    "exclude": [],
+    "max_results": 10,
+    // Whether to show thumbnails of files.
+    "thumbnails": true,
   },
   // Toggles the menu on the focused output when Waybar gets SIGRTMIN+9. Default:
   // none.

@@ -3,21 +3,28 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
+    sync::Arc,
     time::Duration,
 };
 
 use apps::{App, Row, Usage};
+use files::{File, Index, Scope};
 use layer::{Edge, LayerShell};
 use niri_ipc::Action;
+use thumbnail::Thumbnail;
 use waybar_cffi::gtk::{
     self as gtk, Align, CssProvider, Orientation, PolicyType, ReliefStyle, StyleContext,
     WindowType,
     gdk::{self, keys::constants as key},
     gdk_pixbuf::Pixbuf,
     gio,
-    glib::{self, Propagation, UserDirectory},
+    glib::{
+        self, Propagation, UserDirectory,
+        translate::{ToGlibPtr, from_glib_full},
+    },
     pango::EllipsizeMode,
     prelude::*,
 };
@@ -25,7 +32,9 @@ use waybar_cffi::gtk::{
 use crate::{button::add_base_css, config::Link, output::Matcher, state::State};
 
 mod apps;
+mod files;
 mod layer;
+mod thumbnail;
 
 /// The size of the list of programs, in logical pixels.
 const LIST_SIZE: (i32, i32) = (270, 420);
@@ -34,11 +43,18 @@ const PLACES_WIDTH: i32 = 160;
 
 const PICTURE_SIZE: i32 = 48;
 
+/// The size of the icons and thumbnails of files.
+const FILE_ICON_SIZE: i32 = 32;
+
 /// How long to wait after an application is installed or removed before looking at them again, since
 /// package managers tend to change a lot of files at once.
 const RELOAD_DELAY: Duration = Duration::from_secs(1);
 
 thread_local! {
+    /// The files that were there when a menu was last opened, and where they were looked for. The
+    /// menus on every output share this, because it can take up a lot of memory.
+    static FILES: RefCell<Option<(Scope, Arc<Index>)>> = const { RefCell::new(None) };
+
     /// Installs the base CSS, which users can then extend, once for every menu.
     static CSS: () = {
         let css = CssProvider::new();
@@ -86,6 +102,17 @@ struct Inner {
     view: RefCell<View>,
     /// What's in the list at the moment.
     rows: RefCell<Vec<Row>>,
+    /// Where to search for files, or `None` if they shouldn't be.
+    scope: Option<Scope>,
+    /// Whether files are being looked for at the moment.
+    finding_files: Cell<bool>,
+    /// How many of the rows come before the ones for files.
+    file_rows_start: Cell<usize>,
+    /// The thumbnails that have been loaded since the menu was opened, or `None` for files that don't
+    /// have one.
+    thumbnails: RefCell<HashMap<String, Option<Pixbuf>>>,
+    /// Changes whenever the list does, so that results for an old search can be ignored.
+    search_id: Cell<u64>,
 }
 
 /// What to list when there's nothing in the search box.
@@ -158,7 +185,11 @@ impl StartMenu {
         programs.pack_start(&all_programs, false, false, 0);
 
         let search = gtk::SearchEntry::new();
-        search.set_placeholder_text(Some("Search programs"));
+        search.set_placeholder_text(Some(if config.files.enabled {
+            "Search programs and files"
+        } else {
+            "Search programs"
+        }));
         programs.pack_start(&search, false, false, 0);
 
         let places = gtk::Box::new(Orientation::Vertical, 0);
@@ -195,6 +226,11 @@ impl StartMenu {
             pinned: config.pinned.clone().unwrap_or_else(apps::default_pinned),
             view: RefCell::default(),
             rows: RefCell::default(),
+            scope: config.files.enabled.then(|| Scope::new(&config.files)),
+            finding_files: Cell::default(),
+            file_rows_start: Cell::default(),
+            thumbnails: RefCell::default(),
+            search_id: Cell::default(),
         }));
         menu.0.fill_places(&places);
         menu.connect_handlers();
@@ -341,6 +377,9 @@ impl Inner {
         };
 
         self.reload();
+        self.find_files();
+        // The files might have changed.
+        self.thumbnails.take();
         self.usage.replace(Usage::load());
         self.view.replace(View::Home);
         self.search.set_text("");
@@ -445,7 +484,7 @@ impl Inner {
     }
 
     /// Loads the applications again, if they've changed.
-    fn reload(&self) {
+    fn reload(self: &Rc<Self>) {
         if self.stale.replace(false) {
             self.apps.replace(apps::load());
             // The list refers to the old applications.
@@ -453,7 +492,7 @@ impl Inner {
         }
     }
 
-    fn toggle_all_programs(&self) {
+    fn toggle_all_programs(self: &Rc<Self>) {
         let view = match *self.view.borrow() {
             View::Home => View::All(Vec::new()),
             View::All(_) => View::Home,
@@ -464,7 +503,7 @@ impl Inner {
     }
 
     /// Lists whatever should be listed at the moment.
-    fn fill_list(&self) {
+    fn fill_list(self: &Rc<Self>) {
         let apps = self.apps.borrow();
         let query = self.search.text();
         let searching = !query.trim().is_empty();
@@ -485,13 +524,13 @@ impl Inner {
         }
         self.list.show_all();
 
-        // Pressing enter launches the best match.
-        let first = rows.iter().position(|row| matches!(row, Row::App { .. }));
-        if let (true, Some(first)) = (searching, first) {
-            self.list
-                .select_row(self.list.row_at_index(first as i32).as_ref());
-        }
+        self.file_rows_start.set(rows.len());
         self.rows.replace(rows);
+        self.search_id.set(self.search_id.get() + 1);
+        if searching {
+            self.select_best_match();
+            self.search_files();
+        }
 
         // This isn't useful during a search, but hiding it would change the size of the menu.
         self.all_programs.set_sensitive(!searching);
@@ -504,7 +543,202 @@ impl Inner {
         align_label(&self.all_programs);
     }
 
-    fn activate(&self, index: i32) {
+    /// Selects the first result, so that pressing enter opens it.
+    fn select_best_match(&self) {
+        let first = self
+            .rows
+            .borrow()
+            .iter()
+            .position(|row| matches!(row, Row::App { .. } | Row::File(_)));
+        if let Some(first) = first {
+            self.list
+                .select_row(self.list.row_at_index(first as i32).as_ref());
+        }
+    }
+
+    /// Looks for files in the background, unless that's already happening.
+    ///
+    /// Until that's done, searches use the files from the last time.
+    fn find_files(self: &Rc<Self>) {
+        let Some(scope) = self.scope.clone() else {
+            return;
+        };
+        if self.finding_files.replace(true) {
+            return;
+        }
+
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let index = gio::spawn_blocking({
+                let scope = scope.clone();
+                move || Index::load(&scope)
+            })
+            .await;
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            inner.finding_files.set(false);
+            match index {
+                Ok(index) => {
+                    FILES.set(Some((scope, Arc::new(index))));
+                }
+                Err(_) => {
+                    tracing::error!("error received from gio while waiting for task");
+                    // Without this, it would look like they're still being looked for.
+                    if inner.files().is_none() {
+                        FILES.set(Some((scope, Arc::default())));
+                    }
+                }
+            }
+            if !inner.search.text().trim().is_empty() {
+                inner.search_files();
+            }
+        });
+    }
+
+    /// Returns the files to search, if they've been found.
+    fn files(&self) -> Option<Arc<Index>> {
+        FILES.with_borrow(|files| {
+            let (scope, index) = files.as_ref()?;
+            (Some(scope) == self.scope.as_ref()).then(|| index.clone())
+        })
+    }
+
+    /// Searches for files in the background, and lists them after the applications.
+    fn search_files(self: &Rc<Self>) {
+        if self.scope.is_none() {
+            self.set_file_rows(Vec::new());
+            return;
+        }
+        let Some(index) = self.files() else {
+            // This is called again once the files have been found.
+            self.set_file_rows(vec![Row::Heading("Looking for files…".into())]);
+            return;
+        };
+
+        let id = self.search_id.get() + 1;
+        self.search_id.set(id);
+        let query = self.search.text();
+        let limit = self.state.config().start_menu().files.max_results;
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || index.search(&query, limit)).await;
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            if inner.search_id.get() != id {
+                return;
+            }
+            let Ok((total, files)) = result else {
+                tracing::error!("error received from gio while waiting for task");
+                return;
+            };
+            let heading = (!files.is_empty()).then(|| Row::Heading(format!("Files ({total})")));
+            inner.set_file_rows(
+                heading
+                    .into_iter()
+                    .chain(files.into_iter().map(Row::File))
+                    .collect(),
+            );
+        });
+    }
+
+    /// Replaces the rows after the applications, without changing what's selected if possible.
+    fn set_file_rows(self: &Rc<Self>, mut new: Vec<Row>) {
+        let start = self.file_rows_start.get();
+        if start == 0 && new.is_empty() {
+            new.push(Row::Heading("No items match your search.".into()));
+        }
+        if self.rows.borrow()[start..] == new {
+            return;
+        }
+
+        let selected = self
+            .list
+            .selected_row()
+            .and_then(|row| self.rows.borrow().get(row.index() as usize).cloned());
+        for child in self.list.children().into_iter().skip(start) {
+            self.list.remove(&child);
+        }
+        let mut images = Vec::new();
+        for row in &new {
+            let widget = row_widget(&self.apps.borrow(), row);
+            widget.show_all();
+            self.list.add(&widget);
+            if let (Row::File(file), Some(image)) = (row, row_image(&widget))
+                && !file.directory
+            {
+                images.push((file.path.clone(), image));
+            }
+        }
+        if self.state.config().start_menu().files.thumbnails {
+            self.load_thumbnails(images);
+        }
+        let mut rows = self.rows.borrow_mut();
+        rows.truncate(start);
+        rows.extend(new);
+        let selected = selected.and_then(|selected| rows.iter().position(|row| *row == selected));
+        drop(rows);
+
+        match selected {
+            Some(index) => self
+                .list
+                .select_row(self.list.row_at_index(index as i32).as_ref()),
+            None => self.select_best_match(),
+        }
+    }
+
+    /// Replaces the icons of files with thumbnails, as they're loaded in the background.
+    fn load_thumbnails(self: &Rc<Self>, images: Vec<(String, gtk::Image)>) {
+        let scale = self.window.scale_factor();
+        let mut missing = Vec::new();
+        for (path, image) in images {
+            match self.thumbnails.borrow().get(&path) {
+                Some(Some(thumbnail)) => show_thumbnail(&image, thumbnail, scale),
+                Some(None) => {}
+                None => missing.push((path, image.downgrade())),
+            }
+        }
+
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            // Loading one at a time leaves threads free for the next search.
+            for (path, image) in missing {
+                // Once there are other results, there's no point in loading the rest.
+                if image.upgrade().is_none() {
+                    return;
+                }
+                let thumbnail = gio::spawn_blocking({
+                    let path = path.clone();
+                    move || Thumbnail::load(&path, FILE_ICON_SIZE * scale)
+                })
+                .await;
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                let thumbnail = thumbnail.ok().flatten().map(Thumbnail::into_pixbuf);
+                if let (Some(image), Some(thumbnail)) = (image.upgrade(), &thumbnail) {
+                    show_thumbnail(&image, thumbnail, scale);
+                }
+                inner.thumbnails.borrow_mut().insert(path, thumbnail);
+            }
+        });
+    }
+
+    /// Opens the directory that the selected file is in.
+    fn open_parent(&self) {
+        let parent = self.list.selected_row().and_then(|row| {
+            match self.rows.borrow().get(row.index() as usize)? {
+                Row::File(file) => Path::new(&file.path).parent().map(path_string),
+                _ => None,
+            }
+        });
+        if let Some(parent) = parent {
+            self.spawn(vec!["xdg-open".into(), parent]);
+        }
+    }
+
+    fn activate(self: &Rc<Self>, index: i32) {
         let row = usize::try_from(index)
             .ok()
             .and_then(|index| self.rows.borrow().get(index).cloned());
@@ -531,6 +765,7 @@ impl Inner {
                 self.select(index);
                 self.scroll.vadjustment().set_value(position);
             }
+            Some(Row::File(file)) => self.spawn(vec!["xdg-open".into(), file.path]),
             Some(Row::Heading(_) | Row::Separator) | None => {}
         }
     }
@@ -553,7 +788,7 @@ impl Inner {
         });
     }
 
-    fn key_pressed(&self, event: &gdk::EventKey) -> Propagation {
+    fn key_pressed(self: &Rc<Self>, event: &gdk::EventKey) -> Propagation {
         match event.keyval() {
             // The popover handles its own keys.
             _ if self.power_popover.get_visible() => Propagation::Proceed,
@@ -567,6 +802,13 @@ impl Inner {
                     self.fill_list();
                     self.search.grab_focus();
                 }
+                Propagation::Stop
+            }
+            key::Return | key::KP_Enter
+                if self.search.has_focus()
+                    && event.state().contains(gdk::ModifierType::CONTROL_MASK) =>
+            {
+                self.open_parent();
                 Propagation::Stop
             }
             key::Down | key::KP_Down if self.search.has_focus() => {
@@ -713,13 +955,18 @@ impl Inner {
     }
 }
 
-/// Finds the next application or folder after the selected row, wrapping around at the ends.
+/// Finds the next application, folder, or file after the selected row, wrapping around at the ends.
 fn next_row(rows: &[Row], selected: Option<i32>, step: i32) -> Option<i32> {
     let len = rows.len() as i32;
     let start = selected.unwrap_or(if step > 0 { -1 } else { len });
     (1..=len)
         .map(|n| (start + n * step).rem_euclid(len))
-        .find(|index| matches!(rows[*index as usize], Row::App { .. } | Row::Folder { .. }))
+        .find(|index| {
+            matches!(
+                rows[*index as usize],
+                Row::App { .. } | Row::Folder { .. } | Row::File(_)
+            )
+        })
 }
 
 fn row_widget(apps: &[App], row: &Row) -> gtk::ListBoxRow {
@@ -767,6 +1014,36 @@ fn row_widget(apps: &[App], row: &Row) -> gtk::ListBoxRow {
             contents.add(&label(name));
             widget.style_context().add_class("folder");
         }
+        Row::File(File { path, directory }) => {
+            let path = Path::new(path);
+            let kind = if *directory {
+                "inode/directory".into()
+            } else {
+                content_type(&path.to_string_lossy())
+            };
+            let image = gtk::Image::from_gicon(
+                &gio::content_type_get_icon(&kind),
+                gtk::IconSize::LargeToolbar,
+            );
+            image.set_pixel_size(FILE_ICON_SIZE);
+            // Thumbnails can be narrower, but the names should still line up.
+            image.set_size_request(FILE_ICON_SIZE, FILE_ICON_SIZE);
+            contents.add(&image);
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            let text = gtk::Box::new(Orientation::Vertical, 0);
+            text.set_valign(Align::Center);
+            text.add(&label(&name.to_string_lossy()));
+            if let Some(parent) = path.parent() {
+                let location = label(&short_path(parent, &glib::home_dir()));
+                // The end is what tells similar paths apart.
+                location.set_ellipsize(EllipsizeMode::Start);
+                location.style_context().add_class("location");
+                text.add(&location);
+            }
+            contents.add(&text);
+            widget.style_context().add_class("file");
+            widget.set_tooltip_text(path.to_str());
+        }
         Row::Heading(text) => {
             contents.add(&label(text));
             widget.style_context().add_class("heading");
@@ -783,6 +1060,36 @@ fn row_widget(apps: &[App], row: &Row) -> gtk::ListBoxRow {
     }
     widget.add(&contents);
     widget
+}
+
+/// Guesses the type of a file from its name, without looking at what's in it.
+fn content_type(path: &str) -> glib::GString {
+    // The safe version can't leave out the data. If it's given none, it takes the file to be empty
+    // when there's more than one type with the same extension, which includes PNGs.
+    //
+    // SAFETY: the path is valid during the call, everything else can be null, and we own the result,
+    // which is never null.
+    unsafe {
+        from_glib_full(gio::ffi::g_content_type_guess(
+            path.to_glib_none().0,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+        ))
+    }
+}
+
+/// Returns the image at the start of a row.
+fn row_image(row: &gtk::ListBoxRow) -> Option<gtk::Image> {
+    let contents = row.child()?.downcast::<gtk::Box>().ok()?;
+    contents.children().into_iter().next()?.downcast().ok()
+}
+
+fn show_thumbnail(image: &gtk::Image, thumbnail: &Pixbuf, scale: i32) {
+    let surface = thumbnail.create_surface(scale, None::<&gdk::Window>);
+    if surface.is_some() {
+        image.set_from_surface(surface.as_ref());
+    }
 }
 
 /// Creates a separator that can be seen even if Waybar's style removes minimum heights.
@@ -843,8 +1150,23 @@ fn see_through(window: &gtk::Window) {
     );
 }
 
+/// Returns true if any of the words in some text start with a prefix.
+fn starts_word(text: &str, prefix: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric())
+        .any(|word| word.starts_with(prefix))
+}
+
 fn shell(command: &str) -> Vec<String> {
     vec!["sh".into(), "-c".into(), command.into()]
+}
+
+/// Formats a path to be read, with the home directory as `~`.
+fn short_path(path: &Path, home: &Path) -> String {
+    match path.strip_prefix(home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path_string(path),
+    }
 }
 
 fn path_string(path: &Path) -> String {
@@ -854,6 +1176,15 @@ fn path_string(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_paths_start_from_home() {
+        let short = |path: &str| short_path(Path::new(path), Path::new("/home/me"));
+        assert_eq!(short("/home/me"), "~");
+        assert_eq!(short("/home/me/a/b"), "~/a/b");
+        assert_eq!(short("/home/melon/a"), "/home/melon/a");
+        assert_eq!(short("/mnt"), "/mnt");
+    }
 
     #[test]
     fn selection_skips_headings_and_wraps() {
