@@ -5,7 +5,7 @@ macro_rules! typed {
         match $reply {
             Ok(niri_ipc::Response::Handled) => Ok(()),
             Ok(response) => Err($crate::error::Error::unexpected_response(
-                stringify!($variant),
+                "Handled",
                 response,
             )),
             Err(e) => Err($crate::error::Error::NiriReply(e)),

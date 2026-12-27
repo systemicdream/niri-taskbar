@@ -2,13 +2,12 @@ use std::sync::Arc;
 
 use async_channel::{Receiver, Sender};
 use futures::{Stream, StreamExt};
-use niri_ipc::Workspace;
 use waybar_cffi::gtk::{gdk, glib};
 
 use crate::{
     config::Config,
     icon,
-    niri::{Niri, Snapshot, WindowStream},
+    niri::{Niri, Snapshot, StreamEvent, WindowStream},
     notify::{self, EnrichedNotification},
 };
 
@@ -59,7 +58,6 @@ impl State {
         }
 
         glib::spawn_future_local(window_stream(tx.clone(), self.niri().window_stream()));
-        glib::spawn_future_local(workspace_stream(tx.clone(), self.niri().workspace_stream()));
 
         // Niri and Gdk find out about output changes independently, and we need both of them to be
         // up to date to match outputs, so we have to listen to both.
@@ -117,17 +115,13 @@ async fn notify_stream(tx: Sender<Event>) {
 }
 
 async fn window_stream(tx: Sender<Event>, window_stream: WindowStream) {
-    while let Some(snapshot) = window_stream.next().await {
-        if let Err(e) = tx.send(Event::WindowSnapshot(snapshot)).await {
-            tracing::error!(%e, "error sending window snapshot");
-        }
-    }
-}
-
-async fn workspace_stream(tx: Sender<Event>, workspace_stream: Receiver<Vec<Workspace>>) {
-    while workspace_stream.recv().await.is_ok() {
-        if let Err(e) = tx.send(Event::OutputsChanged).await {
-            tracing::error!(%e, "error sending workspaces");
+    while let Some(event) = window_stream.next().await {
+        let event = match event {
+            StreamEvent::Snapshot(snapshot) => Event::WindowSnapshot(snapshot),
+            StreamEvent::WorkspacesChanged => Event::OutputsChanged,
+        };
+        if let Err(e) = tx.send(event).await {
+            tracing::error!(%e, "error sending Niri event");
         }
     }
 }

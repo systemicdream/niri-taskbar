@@ -56,6 +56,9 @@ const GAP: i32 = 6;
 thread_local! {
     /// When a preview was last hidden.
     static LAST_HIDDEN: Cell<Option<Instant>> = const { Cell::new(None) };
+
+    /// Cached session D-Bus connection reused across preview captures.
+    static DBUS_CONNECTION: RefCell<Option<Connection>> = const { RefCell::new(None) };
 }
 
 /// A popup with a window's title and a live picture of the window, shown next to its button while
@@ -330,6 +333,15 @@ fn surface(
     Ok(surface)
 }
 
+async fn session_connection() -> zbus::Result<Connection> {
+    if let Some(conn) = DBUS_CONNECTION.with_borrow(Clone::clone) {
+        return Ok(conn);
+    }
+    let conn = Connection::session().await?;
+    DBUS_CONNECTION.set(Some(conn.clone()));
+    Ok(conn)
+}
+
 /// Captures a window until `left` is closed, calling `show` with each frame.
 ///
 /// Niri's own screenshot action isn't suitable for this, since it replaces the clipboard's contents
@@ -340,11 +352,19 @@ async fn capture(
     left: &Receiver<()>,
     show: impl Fn(Vec<u8>),
 ) -> anyhow::Result<()> {
-    let conn = Connection::session().await?;
+    let conn = session_connection().await?;
     let screencast = proxy(&conn, "/org/gnome/Mutter/ScreenCast", "").await?;
-    let path: OwnedObjectPath = screencast
+    let path: OwnedObjectPath = match screencast
         .call("CreateSession", &(Properties::new(),))
-        .await?;
+        .await
+    {
+        Ok(path) => path,
+        Err(e) => {
+            // Drop the cached connection in case it was closed or reset.
+            DBUS_CONNECTION.set(None);
+            return Err(e.into());
+        }
+    };
     let session = proxy(&conn, path, ".Session").await?;
 
     // From here on, the session has to be left, whatever happens.

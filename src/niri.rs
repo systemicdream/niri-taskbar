@@ -1,9 +1,8 @@
 use std::{collections::HashMap, io};
 
-use async_channel::{Receiver, Sender};
-use niri_ipc::{Action, Event, Output, Reply, Request, Workspace, socket::Socket};
+use niri_ipc::{Action, Event, Output, Reply, Request, socket::Socket};
 pub use state::{Snapshot, Window};
-pub use window_stream::WindowStream;
+pub use window_stream::{StreamEvent, WindowStream};
 
 use crate::error::Error;
 
@@ -51,40 +50,9 @@ impl Niri {
         reply::typed!(FocusedOutput, reply)
     }
 
-    /// Returns a stream of window snapshots.
+    /// Returns a stream of window snapshots and workspace change notifications.
     pub fn window_stream(&self) -> WindowStream {
         WindowStream::new()
-    }
-
-    /// Returns a stream of workspace changes.
-    pub fn workspace_stream(&self) -> Receiver<Vec<Workspace>> {
-        // Reading from the Niri socket blocks, so this needs its own thread.
-        let (tx, rx) = async_channel::unbounded();
-        std::thread::spawn(move || {
-            if let Err(e) = workspace_stream(tx) {
-                tracing::error!(%e, "Niri taskbar workspace stream error");
-            }
-        });
-
-        rx
-    }
-}
-
-fn workspace_stream(tx: Sender<Vec<Workspace>>) -> Result<(), Error> {
-    let mut socket = socket()?;
-    let reply = socket.send(Request::EventStream).map_err(Error::NiriIpc)?;
-    reply::typed!(Handled, reply)?;
-    let mut next = socket.read_events();
-
-    loop {
-        if let Event::WorkspacesChanged { workspaces } =
-            next_event(&mut next).map_err(Error::NiriIpc)?
-        {
-            if tx.send_blocking(workspaces).is_err() {
-                // Nobody is listening any more.
-                return Ok(());
-            }
-        }
     }
 }
 

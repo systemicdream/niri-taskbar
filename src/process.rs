@@ -42,25 +42,34 @@ impl Process {
             .await
             .map_err(|e| Error::Read { e, pid })?;
 
-        // Per proc_pid_stat(5), the parent PID is the fourth element.
-        let ppid = buffer
-            .split(' ')
-            .nth(3)
-            .ok_or_else(|| Error::InsufficientFields { pid })?;
-
-        let ppid = ppid.parse().map_err(|_| Error::ParentMalformedNumber {
-            parent: ppid.to_owned(),
-            pid,
-        })?;
-
         Ok(Self {
-            // Convenience: PPID 0 indicates that the process is an orphan or
-            // PID 1, so we'll just convert that into an Option here to make
-            // things easier for the caller and encapsulate the arcane /proc
-            // knowledge in one place.
-            ppid: if ppid == 0 { None } else { Some(ppid) },
+            ppid: parse_ppid(&buffer, pid)?,
         })
     }
+}
+
+/// Parses the parent PID from the contents of `/proc/{pid}/stat`.
+///
+/// Per `proc_pid_stat(5)`, field 2 (`comm`) is wrapped in parentheses and can contain spaces or
+/// parentheses itself, so we split after the final `')'` before reading field 3 (`state`) and
+/// field 4 (`ppid`).
+fn parse_ppid(stat: &str, pid: i64) -> Result<Option<i64>, Error> {
+    let (_, after_comm) = stat
+        .rsplit_once(") ")
+        .ok_or(Error::InsufficientFields { pid })?;
+
+    let ppid = after_comm
+        .split(' ')
+        .nth(1)
+        .ok_or(Error::InsufficientFields { pid })?;
+
+    let ppid = ppid.parse().map_err(|_| Error::ParentMalformedNumber {
+        parent: ppid.to_owned(),
+        pid,
+    })?;
+
+    // Convenience: PPID 0 indicates that the process is an orphan or PID 1.
+    Ok(if ppid == 0 { None } else { Some(ppid) })
 }
 
 #[derive(Error, Debug)]
@@ -84,4 +93,47 @@ pub enum Error {
         e: futures::io::Error,
         pid: i64,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_standard_stat_line() {
+        assert_eq!(parse_ppid("1234 (firefox) S 1000 1234", 1234).unwrap(), Some(1000));
+    }
+
+    #[test]
+    fn parses_comm_with_spaces_and_parentheses() {
+        assert_eq!(
+            parse_ppid("42 (Web Content) S 99 42", 42).unwrap(),
+            Some(99)
+        );
+        assert_eq!(
+            parse_ppid("42 (Signal (Desktop)) S 99 42", 42).unwrap(),
+            Some(99)
+        );
+    }
+
+    #[test]
+    fn ppid_zero_returns_none() {
+        assert_eq!(parse_ppid("1 (systemd) S 0 1", 1).unwrap(), None);
+    }
+
+    #[test]
+    fn rejects_malformed_stat_lines() {
+        assert!(matches!(
+            parse_ppid("1234 no-parens", 1234),
+            Err(Error::InsufficientFields { pid: 1234 })
+        ));
+        assert!(matches!(
+            parse_ppid("1234 (app) S", 1234),
+            Err(Error::InsufficientFields { pid: 1234 })
+        ));
+        assert!(matches!(
+            parse_ppid("1234 (app) S notanumber", 1234),
+            Err(Error::ParentMalformedNumber { pid: 1234, .. })
+        ));
+    }
 }

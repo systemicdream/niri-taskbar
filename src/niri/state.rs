@@ -71,6 +71,13 @@ impl WindowSet {
                     tracing::warn!(%self, "unexpected state for WorkspaceActivated event");
                 }
             }
+            Event::WindowUrgencyChanged { id, urgent } => {
+                if let Some(Inner::Ready(state)) = &mut self.0 {
+                    state.set_urgency(id, urgent);
+                } else {
+                    tracing::warn!(%self, "unexpected state for WindowUrgencyChanged event");
+                }
+            }
             Event::WindowLayoutsChanged { changes } => {
                 if let Some(Inner::Ready(state)) = &mut self.0 {
                     for (window_id, layout) in changes.into_iter() {
@@ -78,7 +85,7 @@ impl WindowSet {
                     }
                 }
             }
-            _ => {}
+            _ => return None,
         }
 
         if let Some(Inner::Ready(state)) = &self.0 {
@@ -174,6 +181,14 @@ impl Niri {
         // We have to manually patch up the window is_focused values.
         for window in self.windows.values_mut() {
             window.is_focused = Some(window.id) == id;
+        }
+    }
+
+    fn set_urgency(&mut self, id: u64, urgent: bool) {
+        if let Some(window) = self.windows.get_mut(&id) {
+            window.is_urgent = urgent;
+        } else {
+            tracing::warn!(id, urgent, "got window urgency for unknown window");
         }
     }
 
@@ -386,5 +401,34 @@ mod tests {
         });
 
         assert_eq!(shown(snapshot), [(10, "A".into()), (30, "B".into())]);
+    }
+
+    #[test]
+    fn window_urgency_is_tracked() {
+        let mut set = window_set();
+        let snapshot = set
+            .with_event(Event::WindowUrgencyChanged {
+                id: 10,
+                urgent: true,
+            })
+            .expect("snapshot");
+        assert!(snapshot.iter().find(|w| w.id == 10).unwrap().is_urgent);
+
+        let snapshot = set
+            .with_event(Event::WindowUrgencyChanged {
+                id: 10,
+                urgent: false,
+            })
+            .expect("snapshot");
+        assert!(!snapshot.iter().find(|w| w.id == 10).unwrap().is_urgent);
+    }
+
+    #[test]
+    fn unrelated_events_do_not_emit_snapshots() {
+        let mut set = window_set();
+        assert!(
+            set.with_event(Event::OverviewOpenedOrClosed { is_open: true })
+                .is_none()
+        );
     }
 }

@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer};
 pub struct Config {
     #[serde(default)]
     apps: HashMap<String, Vec<AppConfig>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialise_notifications")]
     notifications: Notifications,
     #[serde(default)]
     previews: Previews,
@@ -232,4 +232,52 @@ where
     D: Deserializer<'de>,
 {
     Regex::new(&String::deserialize(de)?).map_err(serde::de::Error::custom)
+}
+
+fn deserialise_notifications<'de, D>(de: D) -> Result<Notifications, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NotificationsConfig {
+        Enabled(bool),
+        Full(Notifications),
+    }
+
+    match NotificationsConfig::deserialize(de)? {
+        NotificationsConfig::Enabled(enabled) => Ok(Notifications {
+            enabled,
+            ..Notifications::default()
+        }),
+        NotificationsConfig::Full(notifications) => Ok(notifications),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::de::IntoDeserializer;
+    use serde::de::value::{BoolDeserializer, Error as ValueError, MapDeserializer};
+
+    use super::*;
+
+    #[test]
+    fn notifications_accepts_bool_or_object() {
+        let disabled =
+            deserialise_notifications(BoolDeserializer::<ValueError>::new(false)).unwrap();
+        assert!(!disabled.enabled);
+        assert!(disabled.use_desktop_entry);
+
+        let enabled =
+            deserialise_notifications(BoolDeserializer::<ValueError>::new(true)).unwrap();
+        assert!(enabled.enabled);
+
+        let map = MapDeserializer::<_, ValueError>::new(
+            [("enabled", false), ("use_fuzzy_matching", true)].into_iter(),
+        );
+        let full = deserialise_notifications(map.into_deserializer()).unwrap();
+        assert!(!full.enabled);
+        assert!(full.use_fuzzy_matching);
+        assert!(full.use_desktop_entry);
+    }
 }

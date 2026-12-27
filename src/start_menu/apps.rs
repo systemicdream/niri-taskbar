@@ -40,6 +40,7 @@ pub struct App {
     /// The desktop entry ID, without the `.desktop` suffix.
     pub id: String,
     pub name: String,
+    lower_name: String,
     pub description: Option<String>,
     pub icon: Option<gio::Icon>,
     /// The desktop entry itself.
@@ -68,9 +69,12 @@ pub fn load() -> Vec<App> {
                 )
                 .join(" ")
                 .to_lowercase();
+            let name: String = info.display_name().into();
+            let lower_name = name.to_lowercase();
             Some(App {
                 id: strip_suffix(&info.id()?).to_owned(),
-                name: info.display_name().into(),
+                name,
+                lower_name,
                 description: info.description().map(Into::into),
                 icon: info.icon(),
                 path: info.filename()?,
@@ -78,7 +82,7 @@ pub fn load() -> Vec<App> {
                 keywords,
             })
         })
-        .sorted_by_cached_key(|app| app.name.to_lowercase())
+        .sorted_by(|a, b| a.lower_name.cmp(&b.lower_name))
         .collect()
 }
 
@@ -203,13 +207,13 @@ pub fn search(apps: &[App], usage: &Usage, query: &str) -> Vec<Row> {
 
 /// Returns how well an application matches a lower case query, where less is better.
 fn rank(app: &App, query: &str) -> Option<u8> {
-    let name = app.name.to_lowercase();
+    let name = &app.lower_name;
     if name.starts_with(query) {
         return Some(0);
     }
 
     let words = || query.split_whitespace();
-    if words().all(|word| starts_word(&name, word)) {
+    if words().all(|word| starts_word(name, word)) {
         Some(1)
     } else if words().all(|word| name.contains(word)) {
         Some(2)
@@ -369,6 +373,7 @@ mod tests {
         App {
             id: name.to_lowercase(),
             name: name.into(),
+            lower_name: name.to_lowercase(),
             folder: folder(categories),
             keywords: keywords.into(),
             ..App::default()

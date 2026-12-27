@@ -11,6 +11,7 @@ use waybar_cffi::gtk::{
     StateFlags,
     gdk::{EventButton, EventMask},
     gdk_pixbuf::Pixbuf,
+    gio,
     glib::{self, Propagation},
     prelude::{
         BoxExt, ButtonExt, Cast, ContainerExt, CssProviderExt, GdkPixbufExt, IconThemeExt,
@@ -43,10 +44,14 @@ pub struct Button {
     button: gtk::Button,
     columns: Columns,
     drag: Rc<Drag>,
+    focused: Cell<bool>,
+    niri_urgent: Cell<bool>,
+    notify_urgent: Cell<bool>,
     preview: Preview,
     /// How many buttons share this button's column.
     rows: Cell<usize>,
     state: State,
+    title: RefCell<Option<String>>,
 }
 
 /// Where a dragged button was dropped.
@@ -302,8 +307,12 @@ impl Button {
             button,
             columns: columns.clone(),
             drag: Rc::default(),
+            focused: Cell::new(false),
+            niri_urgent: Cell::new(false),
+            notify_urgent: Cell::new(false),
             rows: Cell::new(1),
             state,
+            title: RefCell::new(None),
         };
 
         // Set up our event handlers. It's easier to do this with self already available.
@@ -318,11 +327,16 @@ impl Button {
     /// Sets whether the window represented by this button is currently focused.
     #[tracing::instrument(level = "TRACE")]
     pub fn set_focus(&self, focus: bool) {
-        let context = self.button.style_context();
+        if self.focused.replace(focus) == focus {
+            return;
+        }
 
+        let context = self.button.style_context();
         if focus {
             context.add_class("focused");
-            context.remove_class("urgent");
+            if self.notify_urgent.replace(false) {
+                self.sync_urgent();
+            }
         } else {
             context.remove_class("focused");
         }
@@ -331,20 +345,24 @@ impl Button {
     /// Sets the window title.
     #[tracing::instrument(level = "TRACE")]
     pub fn set_title(&self, title: Option<&str>) {
+        if self.title.borrow().as_deref() == title {
+            return;
+        }
+        self.title.replace(title.map(str::to_owned));
         self.preview.set_title(title);
 
         // Apply any app styling rules.
         if let Some(app_id) = &self.app_id {
+            let config = self.state.config();
+            let context = self.button.style_context();
+
+            // First, remove all the possible classes for this app.
+            for class in config.app_classes(app_id) {
+                context.remove_class(class);
+            }
+
+            // Now add the classes that actually do match.
             if let Some(title) = title {
-                let config = self.state.config();
-                let context = self.button.style_context();
-
-                // First, remove all the possible classes for this app.
-                for class in config.app_classes(app_id) {
-                    context.remove_class(class);
-                }
-
-                // Now add the classes that actually do match.
                 for class in config.app_matches(app_id, title) {
                     context.add_class(class);
                 }
@@ -357,12 +375,34 @@ impl Button {
         self.preview.set_window_size(size);
     }
 
-    /// Sets the window to urgent: that is, needing attention.
+    /// Sets whether Niri itself reports this window as urgent.
+    #[tracing::instrument(level = "TRACE")]
+    pub fn set_niri_urgent(&self, urgent: bool) {
+        if self.niri_urgent.replace(urgent) != urgent {
+            self.sync_urgent();
+        }
+    }
+
+    /// Sets the window to urgent from a notification.
     ///
     /// This state is automatically cleared the next time the window is focused.
     #[tracing::instrument(level = "TRACE")]
     pub fn set_urgent(&self) {
-        self.button.style_context().add_class("urgent");
+        if self.focused.get() {
+            return;
+        }
+        if !self.notify_urgent.replace(true) {
+            self.sync_urgent();
+        }
+    }
+
+    fn sync_urgent(&self) {
+        let context = self.button.style_context();
+        if self.niri_urgent.get() || self.notify_urgent.get() {
+            context.add_class("urgent");
+        } else {
+            context.remove_class("urgent");
+        }
     }
 
     /// Sets how many buttons share this button's column.
@@ -409,9 +449,18 @@ impl Button {
                 return;
             }
 
-            if let Err(e) = state.niri().activate_window(window_id) {
-                tracing::warn!(%e, id = window_id, "error trying to activate window");
-            }
+            let niri = *state.niri();
+            glib::spawn_future_local(async move {
+                match gio::spawn_blocking(move || niri.activate_window(window_id)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        tracing::warn!(%e, id = window_id, "error trying to activate window");
+                    }
+                    Err(_) => {
+                        tracing::error!("error received from gio while waiting for task");
+                    }
+                }
+            });
         });
     }
 
@@ -569,25 +618,12 @@ impl Button {
 
         self.button
             .connect_size_allocate(move |button, allocation| {
-                // Figure out if we actually need to redraw, since it's relatively expensive.
-                //
-                // The first condition is pretty easy: is there an image on the button? If not,
-                // then it's the first draw, and we have no choice but to draw.
-                let mut must_redraw = button.image().is_none();
-
-                // Otherwise, let's check if the size allocation has changed since the last time
-                // this was called.
-                if !must_redraw {
-                    if let Some(last_size) = last_size.take() {
-                        if &last_size != allocation {
-                            must_redraw = true;
-                        }
-                    } else {
-                        must_redraw = true;
-                    }
-
-                    last_size.replace(Some(*allocation));
-                }
+                // Figure out if we actually need to redraw, since it's relatively expensive:
+                // either there is no image yet (first draw or after `set_rows`), or the size
+                // allocation has changed since the last draw.
+                let must_redraw =
+                    button.image().is_none() || last_size.borrow().as_ref() != Some(allocation);
+                last_size.replace(Some(*allocation));
 
                 if must_redraw {
                     // Calculate the actual image size we need.

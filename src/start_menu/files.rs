@@ -71,6 +71,8 @@ fn expand(path: &str, home: &Path) -> PathBuf {
 
 struct Entry {
     path: Box<str>,
+    /// Lowercased file name, cached so searches don't allocate per entry.
+    lower_name: Box<str>,
     /// The length of the directory that the search started from, which isn't searched itself.
     root: usize,
     directory: bool,
@@ -107,8 +109,15 @@ impl Index {
                                     if let Ok(path) =
                                         entry.into_path().into_os_string().into_string()
                                     {
+                                        let lower_name = path[root..]
+                                            .rsplit('/')
+                                            .next()
+                                            .unwrap_or_default()
+                                            .to_lowercase()
+                                            .into();
                                         let _ = sender.send(Entry {
                                             path: path.into(),
+                                            lower_name,
                                             root,
                                             directory,
                                         });
@@ -143,7 +152,7 @@ impl Index {
             .iter()
             .filter_map(|entry| {
                 let path = &entry.path[entry.root..];
-                let rank = rank(path, &query, &words)?;
+                let rank = rank(path, &entry.lower_name, &query, &words)?;
                 let depth = path.matches('/').count();
                 Some((rank, depth, &*entry.path, entry.directory))
             })
@@ -171,19 +180,21 @@ impl Index {
 }
 
 /// Returns how well a path matches a lower case query, where less is better.
-fn rank(path: &str, query: &str, words: &[&str]) -> Option<u8> {
-    let name = path.rsplit('/').next()?.to_lowercase();
+fn rank(path: &str, name: &str, query: &str, words: &[&str]) -> Option<u8> {
+    if name.is_empty() {
+        return None;
+    }
     // Something in the name has to match, or else everything in a matching directory would.
     if !words.iter().any(|word| name.contains(word)) {
         return None;
     }
 
-    let stem = name.rsplit_once('.').map_or(&*name, |(stem, _)| stem);
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
     if name == query || stem == query {
         Some(0)
     } else if name.starts_with(query) {
         Some(1)
-    } else if words.iter().all(|word| super::starts_word(&name, word)) {
+    } else if words.iter().all(|word| super::starts_word(name, word)) {
         Some(2)
     } else if words.iter().all(|word| name.contains(word)) {
         Some(3)
@@ -198,7 +209,8 @@ mod tests {
     use super::*;
 
     fn rank(path: &str, query: &str) -> Option<u8> {
-        super::rank(path, query, &query.split_whitespace().collect_vec())
+        let name = path.rsplit('/').next()?.to_lowercase();
+        super::rank(path, &name, query, &query.split_whitespace().collect_vec())
     }
 
     /// A directory that's deleted afterwards.

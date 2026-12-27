@@ -27,9 +27,6 @@ the AUR][aur].
 
 Users of other distributions and OSes will need to build from source.
 
-At the moment, this needs to built from source.
-distro, let me know and I'll update the README.)
-
 ### Requirements
 
 - Rust 1.87.0 or later
@@ -324,17 +321,15 @@ expect!
 
 ### Notifications
 
-You can enable the `notifications` configuration option to have the taskbar
-listen to notifications and attempt to highlight the app that sent the
-notification.
-
-Configuration wise:
+Notification support is enabled by default, and listens to notifications to
+attempt to highlight the app that sent the notification. You can turn it off or
+configure it with:
 
 ```jsonc
 {
   "cffi/niri-taskbar": {
     // other settings
-    "notifications": true,
+    "notifications": false,
   },
 }
 ```

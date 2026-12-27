@@ -1,5 +1,5 @@
 use async_channel::{Receiver, Sender};
-use niri_ipc::Request;
+use niri_ipc::{Event, Request};
 
 use crate::error::Error;
 
@@ -8,9 +8,16 @@ use super::{
     state::{Snapshot, WindowSet},
 };
 
-/// A stream that receives events from Niri and produces a stream of window [`Snapshot`]s.
+/// An item produced by [`WindowStream`].
+pub enum StreamEvent {
+    Snapshot(Snapshot),
+    WorkspacesChanged,
+}
+
+/// A stream that receives events from Niri and produces window [`Snapshot`]s and workspace change
+/// notifications over a single Niri event stream connection.
 pub struct WindowStream {
-    rx: Receiver<Snapshot>,
+    rx: Receiver<StreamEvent>,
 }
 
 impl WindowStream {
@@ -25,13 +32,13 @@ impl WindowStream {
         Self { rx }
     }
 
-    /// Awaits the next [`Snapshot`].
-    pub async fn next(&self) -> Option<Snapshot> {
+    /// Awaits the next [`StreamEvent`].
+    pub async fn next(&self) -> Option<StreamEvent> {
         self.rx.recv().await.ok()
     }
 }
 
-fn window_stream(tx: Sender<Snapshot>) -> Result<(), Error> {
+fn window_stream(tx: Sender<StreamEvent>) -> Result<(), Error> {
     let mut socket = socket()?;
     let reply = socket.send(Request::EventStream).map_err(Error::NiriIpc)?;
     reply::typed!(Handled, reply)?;
@@ -43,8 +50,13 @@ fn window_stream(tx: Sender<Snapshot>) -> Result<(), Error> {
         // doesn't matter what happens to this process.
         match next_event(&mut next) {
             Ok(event) => {
+                let workspaces_changed = matches!(event, Event::WorkspacesChanged { .. });
+                if workspaces_changed {
+                    tx.send_blocking(StreamEvent::WorkspacesChanged)
+                        .map_err(|_| Error::WindowStreamSend)?;
+                }
                 if let Some(snapshot) = state.with_event(event) {
-                    tx.send_blocking(snapshot)
+                    tx.send_blocking(StreamEvent::Snapshot(snapshot))
                         .map_err(|_| Error::WindowStreamSend)?;
                 }
             }

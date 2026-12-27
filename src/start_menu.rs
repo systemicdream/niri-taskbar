@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use apps::{App, Pins, Row, Usage};
@@ -50,10 +50,24 @@ const FILE_ICON_SIZE: i32 = 32;
 /// package managers tend to change a lot of files at once.
 const RELOAD_DELAY: Duration = Duration::from_secs(1);
 
+/// How long to reuse a file index before re-walking the configured directories on menu open.
+const FILE_INDEX_TTL: Duration = Duration::from_secs(15);
+
+/// How long to wait after typing before scanning the file index, so rapid typing skips intermediate
+/// searches.
+const FILE_SEARCH_DEBOUNCE: Duration = Duration::from_millis(40);
+
+struct CachedFiles {
+    scope: Scope,
+    index: Arc<Index>,
+    /// When this index was loaded, or `None` if it's an empty fallback after an error.
+    loaded_at: Option<Instant>,
+}
+
 thread_local! {
     /// The files that were there when a menu was last opened, and where they were looked for. The
     /// menus on every output share this, because it can take up a lot of memory.
-    static FILES: RefCell<Option<(Scope, Arc<Index>)>> = const { RefCell::new(None) };
+    static FILES: RefCell<Option<CachedFiles>> = const { RefCell::new(None) };
 
     /// Installs the base CSS, which users can then extend, once for every menu.
     static CSS: () = {
@@ -412,15 +426,19 @@ impl Inner {
             return;
         };
 
-        self.reload();
+        self.reload_apps();
         self.find_files();
         // The files might have changed.
         self.thumbnails.take();
         self.usage.replace(Usage::load());
         self.load_pins();
         self.view.replace(View::Home);
-        self.search.set_text("");
-        self.fill_list();
+        if self.search.text().is_empty() {
+            self.fill_list();
+        } else {
+            // Clearing non-empty text emits `changed`, which calls `fill_list`.
+            self.search.set_text("");
+        }
         self.search.grab_focus();
 
         self.layer.set_monitor(&self.window, &monitor);
@@ -522,9 +540,18 @@ impl Inner {
     }
 
     /// Loads the applications again, if they've changed.
-    fn reload(self: &Rc<Self>) {
+    fn reload_apps(&self) -> bool {
         if self.stale.replace(false) {
             self.apps.replace(apps::load());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Loads the applications again if they've changed, and refreshes the list if the menu is open.
+    fn reload(self: &Rc<Self>) {
+        if self.reload_apps() && self.is_open() {
             // The list refers to the old applications.
             self.fill_list();
         }
@@ -616,7 +643,7 @@ impl Inner {
         self.search_id.set(self.search_id.get() + 1);
         if searching {
             self.select_best_match();
-            self.search_files();
+            self.search_files(true);
         }
 
         // This isn't useful during a search, but hiding it would change the size of the menu.
@@ -643,14 +670,22 @@ impl Inner {
         }
     }
 
-    /// Looks for files in the background, unless that's already happening.
+    /// Looks for files in the background, unless that's already happening or a fresh index exists.
     ///
     /// Until that's done, searches use the files from the last time.
     fn find_files(self: &Rc<Self>) {
         let Some(scope) = self.scope.clone() else {
             return;
         };
-        if self.finding_files.replace(true) {
+        let fresh = FILES.with_borrow(|files| {
+            files.as_ref().is_some_and(|cached| {
+                cached.scope == scope
+                    && cached
+                        .loaded_at
+                        .is_some_and(|loaded_at| loaded_at.elapsed() < FILE_INDEX_TTL)
+            })
+        });
+        if fresh || self.finding_files.replace(true) {
             return;
         }
 
@@ -667,18 +702,26 @@ impl Inner {
             inner.finding_files.set(false);
             match index {
                 Ok(index) => {
-                    FILES.set(Some((scope, Arc::new(index))));
+                    FILES.set(Some(CachedFiles {
+                        scope,
+                        index: Arc::new(index),
+                        loaded_at: Some(Instant::now()),
+                    }));
                 }
                 Err(_) => {
                     tracing::error!("error received from gio while waiting for task");
                     // Without this, it would look like they're still being looked for.
                     if inner.files().is_none() {
-                        FILES.set(Some((scope, Arc::default())));
+                        FILES.set(Some(CachedFiles {
+                            scope,
+                            index: Arc::default(),
+                            loaded_at: None,
+                        }));
                     }
                 }
             }
-            if !inner.search.text().trim().is_empty() {
-                inner.search_files();
+            if inner.is_open() && !inner.search.text().trim().is_empty() {
+                inner.search_files(false);
             }
         });
     }
@@ -686,13 +729,13 @@ impl Inner {
     /// Returns the files to search, if they've been found.
     fn files(&self) -> Option<Arc<Index>> {
         FILES.with_borrow(|files| {
-            let (scope, index) = files.as_ref()?;
-            (Some(scope) == self.scope.as_ref()).then(|| index.clone())
+            let cached = files.as_ref()?;
+            (Some(&cached.scope) == self.scope.as_ref()).then(|| cached.index.clone())
         })
     }
 
     /// Searches for files in the background, and lists them after the applications.
-    fn search_files(self: &Rc<Self>) {
+    fn search_files(self: &Rc<Self>, debounce: bool) {
         if self.scope.is_none() {
             self.set_file_rows(Vec::new());
             return;
@@ -709,11 +752,21 @@ impl Inner {
         let limit = self.state.config().start_menu().files.max_results;
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
+            if debounce {
+                glib::timeout_future(FILE_SEARCH_DEBOUNCE).await;
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                if !inner.is_open() || inner.search_id.get() != id {
+                    return;
+                }
+            }
+
             let result = gio::spawn_blocking(move || index.search(&query, limit)).await;
             let Some(inner) = weak.upgrade() else {
                 return;
             };
-            if inner.search_id.get() != id {
+            if !inner.is_open() || inner.search_id.get() != id {
                 return;
             }
             let Ok((total, files)) = result else {
@@ -831,12 +884,21 @@ impl Inner {
             .and_then(|index| self.rows.borrow().get(index).cloned());
         match row {
             Some(Row::App { index, .. }) => {
-                let command = self.apps.borrow().get(index).map(|app| {
-                    Usage::record(&app.id);
-                    ["gio".into(), "launch".into(), path_string(&app.path)]
-                });
-                if let Some(command) = command {
-                    self.spawn(command.into());
+                let app = self
+                    .apps
+                    .borrow()
+                    .get(index)
+                    .map(|app| (app.id.clone(), path_string(&app.path)));
+                if let Some((id, path)) = app {
+                    glib::spawn_future_local(async move {
+                        if gio::spawn_blocking(move || Usage::record(&id))
+                            .await
+                            .is_err()
+                        {
+                            tracing::error!("error received from gio while waiting for task");
+                        }
+                    });
+                    self.spawn(vec!["gio".into(), "launch".into(), path]);
                 }
             }
             Some(Row::Folder { name, .. }) => {

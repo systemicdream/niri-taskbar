@@ -477,6 +477,7 @@ impl Instance {
             // Update the window properties.
             button.set_rows(rows.get(&key).copied().unwrap_or(1));
             button.set_focus(window.is_focused);
+            button.set_niri_urgent(window.is_urgent);
             button.set_title(window.title.as_deref());
             button.set_window_size(window.layout.window_size);
 

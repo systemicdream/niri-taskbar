@@ -11,7 +11,7 @@ use waybar_cffi::gtk::{
 
 /// A cache for taskbar icons.
 #[derive(Debug, Clone, Default)]
-pub struct Cache(Arc<Mutex<HashMap<String, PathBuf>>>);
+pub struct Cache(Arc<Mutex<HashMap<String, Option<PathBuf>>>>);
 
 impl Cache {
     /// Look up an icon for the given application ID.
@@ -19,13 +19,13 @@ impl Cache {
     pub fn lookup(&self, id: &str) -> Option<PathBuf> {
         let mut cache = self.0.lock().expect("icon cache lock");
 
-        if !cache.contains_key(id) {
-            if let Some(path) = lookup(id) {
-                cache.insert(id.to_string(), path);
-            }
+        if let Some(path) = cache.get(id) {
+            return path.clone();
         }
 
-        cache.get(id).cloned()
+        let path = lookup(id);
+        cache.insert(id.to_string(), path.clone());
+        path
     }
 }
 
