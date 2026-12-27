@@ -51,3 +51,27 @@ window.niri-taskbar-popup {
   color: white;
   padding: 8px;
 }
+
+/* The context menu shown when right-clicking a taskbar button. */
+menu.niri-taskbar-menu {
+  background: rgba(30, 30, 30, 0.95);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 6px;
+  color: white;
+  padding: 4px;
+}
+
+menu.niri-taskbar-menu menuitem {
+  border-radius: 4px;
+  padding: 5px 12px;
+}
+
+menu.niri-taskbar-menu menuitem:hover {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+menu.niri-taskbar-menu separator {
+  background: rgba(255, 255, 255, 0.2);
+  margin: 4px 6px;
+  min-height: 1px;
+}

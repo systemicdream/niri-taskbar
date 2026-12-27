@@ -10,7 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use apps::{App, Pins, Row, Usage};
+use apps::{App, Row, Usage};
+pub(crate) use apps::{Pins, desktop_id_for_app};
 use files::{File, Index, Scope};
 use layer::{Edge, LayerShell};
 use niri_ipc::Action;
@@ -104,11 +105,10 @@ struct Inner {
     /// This is a popover because, unlike a menu, it's a part of the window: dismissing a menu leaves
     /// Gtk waiting for a button release that never comes, and nothing can be clicked after that.
     power_popover: gtk::Popover,
-    /// What's shown after right clicking on an application, which is a popover for the same reason.
+    /// What's shown after right clicking on an application or file, which is a popover for the
+    /// same reason.
     pin_popover: gtk::Popover,
-    pin_button: gtk::Button,
-    /// The ID of the application that was right clicked on.
-    pin_target: RefCell<String>,
+    pin_box: gtk::Box,
     /// Recognises right clicks on the list, for as long as this exists.
     right_click: gtk::GestureMultiPress,
     /// Invisible windows that cover every output while the menu is open, so that clicking outside
@@ -231,10 +231,8 @@ impl StartMenu {
         pin_popover
             .style_context()
             .add_class("niri-taskbar-pin-options");
-        let pin_button = gtk::Button::new();
-        pin_button.set_relief(ReliefStyle::None);
-        pin_button.show();
-        pin_popover.add(&pin_button);
+        let pin_box = gtk::Box::new(Orientation::Vertical, 0);
+        pin_popover.add(&pin_box);
         let right_click = gtk::GestureMultiPress::new(&list);
         right_click.set_button(gdk::BUTTON_SECONDARY);
 
@@ -251,8 +249,7 @@ impl StartMenu {
             power_options,
             power_popover,
             pin_popover,
-            pin_button,
-            pin_target: RefCell::default(),
+            pin_box,
             right_click,
             catchers: RefCell::default(),
             apps: RefCell::default(),
@@ -352,12 +349,9 @@ impl StartMenu {
         // Waiting for the release means that it can't go missing when the popover opens.
         inner.right_click.connect_released(move |_, _, _, y| {
             if let Some(inner) = weak.upgrade() {
-                inner.show_pin_popover(y as i32);
+                inner.show_row_popover(y as i32);
             }
         });
-        inner
-            .pin_button
-            .connect_clicked(inner.handler(|inner| inner.toggle_pin()));
         inner
             .pin_popover
             .connect_closed(inner.handler(|inner| inner.search.grab_focus_without_selecting()));
@@ -562,40 +556,99 @@ impl Inner {
         self.pins.replace(Pins::load(configured));
     }
 
-    /// Offers to pin or unpin the application at this height in the list, if there is one.
-    fn show_pin_popover(&self, y: i32) {
+    /// Shows a context popover for the application or file at this height in the list.
+    fn show_row_popover(self: &Rc<Self>, y: i32) {
         let Some(row) = self.list.row_at_y(y) else {
             return;
         };
-        let id = match self.rows.borrow().get(row.index() as usize) {
-            Some(Row::App { index, .. }) => {
-                self.apps.borrow().get(*index).map(|app| app.id.clone())
-            }
-            _ => None,
-        };
-        let Some(id) = id else {
-            return;
-        };
+        let target = self.rows.borrow().get(row.index() as usize).cloned();
 
-        self.pin_button
-            .set_label(if self.pins.borrow().contains(&id) {
-                "Unpin from Start Menu"
-            } else {
-                "Pin to Start Menu"
-            });
-        self.pin_target.replace(id);
+        for child in self.pin_box.children() {
+            self.pin_box.remove(&child);
+        }
+
+        match target {
+            Some(Row::App { index, .. }) => {
+                let app_info = self
+                    .apps
+                    .borrow()
+                    .get(index)
+                    .map(|app| (app.id.clone(), apps::actions(app)));
+                let Some((id, actions)) = app_info else {
+                    return;
+                };
+
+                for action in &actions {
+                    let button = popover_button(&action.name);
+                    let id = id.clone();
+                    let command = action.command.clone();
+                    button.connect_clicked(self.handler(move |inner| {
+                        record_usage(id.clone());
+                        inner.spawn(command.clone());
+                    }));
+                    self.pin_box.pack_start(&button, false, false, 0);
+                }
+
+                if !actions.is_empty() {
+                    let divider = separator();
+                    divider.set_margin_top(3);
+                    divider.set_margin_bottom(3);
+                    self.pin_box.pack_start(&divider, false, false, 0);
+                }
+
+                let pin_label = if self.pins.borrow().contains(&id) {
+                    "Unpin from Start Menu"
+                } else {
+                    "Pin to Start Menu"
+                };
+                let pin_button = popover_button(pin_label);
+                pin_button.connect_clicked(self.handler(move |inner| inner.toggle_pin(&id)));
+                self.pin_box.pack_start(&pin_button, false, false, 0);
+            }
+            Some(Row::File(file)) => {
+                let open = popover_button("Open");
+                {
+                    let path = file.path.clone();
+                    open.connect_clicked(
+                        self.handler(move |inner| inner.spawn(vec!["xdg-open".into(), path.clone()])),
+                    );
+                }
+                self.pin_box.pack_start(&open, false, false, 0);
+
+                if let Some(parent) = Path::new(&file.path).parent().map(path_string) {
+                    let open_folder = popover_button("Open containing folder");
+                    open_folder.connect_clicked(self.handler(move |inner| {
+                        inner.spawn(vec!["xdg-open".into(), parent.clone()]);
+                    }));
+                    self.pin_box.pack_start(&open_folder, false, false, 0);
+                }
+
+                let copy = popover_button("Copy path");
+                {
+                    let path = file.path.clone();
+                    copy.connect_clicked(self.handler(move |inner| {
+                        gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD).set_text(&path);
+                        inner.close();
+                    }));
+                }
+                self.pin_box.pack_start(&copy, false, false, 0);
+            }
+            _ => return,
+        }
+
+        self.pin_box.show_all();
         self.list.select_row(Some(&row));
         self.pin_popover.set_pointing_to(&row.allocation());
         self.pin_popover.popup();
     }
 
-    /// Pins or unpins the application that was right clicked on.
-    fn toggle_pin(self: &Rc<Self>) {
+    /// Pins or unpins the given application.
+    fn toggle_pin(self: &Rc<Self>, id: &str) {
         self.pin_popover.hide();
         self.search.grab_focus_without_selecting();
 
         let configured = self.state.config().start_menu().pinned.as_deref();
-        if let Err(e) = Pins::toggle(configured, &self.pin_target.borrow()) {
+        if let Err(e) = Pins::toggle(configured, id) {
             tracing::warn!(%e, "cannot save pinned applications");
             return;
         }
@@ -890,14 +943,7 @@ impl Inner {
                     .get(index)
                     .map(|app| (app.id.clone(), path_string(&app.path)));
                 if let Some((id, path)) = app {
-                    glib::spawn_future_local(async move {
-                        if gio::spawn_blocking(move || Usage::record(&id))
-                            .await
-                            .is_err()
-                        {
-                            tracing::error!("error received from gio while waiting for task");
-                        }
-                    });
+                    record_usage(id);
                     self.spawn(vec!["gio".into(), "launch".into(), path]);
                 }
             }
@@ -1248,6 +1294,26 @@ fn separator() -> gtk::Separator {
     let separator = gtk::Separator::new(Orientation::Horizontal);
     separator.set_size_request(-1, 1);
     separator
+}
+
+/// Creates a button for a context popover.
+fn popover_button(name: &str) -> gtk::Button {
+    let button = gtk::Button::with_label(name);
+    button.set_relief(ReliefStyle::None);
+    align_label(&button);
+    button
+}
+
+/// Records an application launch on a background thread.
+fn record_usage(id: String) {
+    glib::spawn_future_local(async move {
+        if gio::spawn_blocking(move || Usage::record(&id))
+            .await
+            .is_err()
+        {
+            tracing::error!("error received from gio while waiting for task");
+        }
+    });
 }
 
 /// Puts a button's label at the start of the button, and lets it be cut short.

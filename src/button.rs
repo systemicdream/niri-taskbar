@@ -6,22 +6,25 @@ use std::{
     time::Duration,
 };
 
+use niri_ipc::Action;
 use waybar_cffi::gtk::{
     self as gtk, Border, CssProvider, IconLookupFlags, IconSize, IconTheme, ReliefStyle,
     StateFlags,
-    gdk::{EventButton, EventMask},
+    gdk::{self, EventButton, EventMask, Gravity},
     gdk_pixbuf::Pixbuf,
     gio,
     glib::{self, Propagation},
     prelude::{
-        BoxExt, ButtonExt, Cast, ContainerExt, CssProviderExt, GdkPixbufExt, IconThemeExt,
-        ImageExt, IsA, OverlayExt, StaticType, StyleContextExt, WidgetExt, WidgetExtManual,
+        BoxExt, ButtonExt, Cast, ContainerExt, CssProviderExt, GdkPixbufExt, GtkMenuExt,
+        GtkMenuItemExt, IconThemeExt, ImageExt, IsA, MenuShellExt, OverlayExt, StaticType,
+        StyleContextExt, WidgetExt, WidgetExtManual,
     },
 };
 
 use crate::{
     column::Columns,
     preview::Preview,
+    start_menu::{Pins, desktop_id_for_app},
     state::{Event, State},
 };
 
@@ -44,12 +47,14 @@ pub struct Button {
     button: gtk::Button,
     columns: Columns,
     drag: Rc<Drag>,
+    floating: Rc<Cell<bool>>,
     focused: Cell<bool>,
+    menu: Rc<RefCell<Option<gtk::Menu>>>,
     niri_urgent: Cell<bool>,
     notify_urgent: Cell<bool>,
     preview: Preview,
     /// How many buttons share this button's column.
-    rows: Cell<usize>,
+    rows: Rc<Cell<usize>>,
     state: State,
     title: RefCell<Option<String>>,
 }
@@ -307,10 +312,12 @@ impl Button {
             button,
             columns: columns.clone(),
             drag: Rc::default(),
+            floating: Rc::new(Cell::new(false)),
             focused: Cell::new(false),
+            menu: Rc::default(),
             niri_urgent: Cell::new(false),
             notify_urgent: Cell::new(false),
-            rows: Cell::new(1),
+            rows: Rc::new(Cell::new(1)),
             state,
             title: RefCell::new(None),
         };
@@ -319,6 +326,7 @@ impl Button {
         button.connect_click_handler(window.id);
         button.connect_drag_handlers(window.id);
         button.connect_preview_handlers();
+        button.connect_context_menu_handler(window.id);
         button.connect_size_allocate(icon_path);
 
         button
@@ -405,6 +413,18 @@ impl Button {
         }
     }
 
+    /// Sets whether the window represented by this button is currently floating.
+    pub fn set_floating(&self, floating: bool) {
+        if self.floating.replace(floating) != floating {
+            let context = self.button.style_context();
+            if floating {
+                context.add_class("floating");
+            } else {
+                context.remove_class("floating");
+            }
+        }
+    }
+
     /// Sets how many buttons share this button's column.
     pub fn set_rows(&self, rows: usize) {
         if self.rows.replace(rows) != rows {
@@ -467,10 +487,11 @@ impl Button {
     /// Shows a preview of the window while the pointer is on the button.
     fn connect_preview_handlers(&self) {
         let drag = self.drag.clone();
+        let menu = self.menu.clone();
         let preview = self.preview.clone();
         self.button.connect_enter_notify_event(move |_, _| {
-            // Previews would get in the way of dragging.
-            if drag.start.get().is_none() {
+            // Previews would get in the way of dragging or the context menu.
+            if drag.start.get().is_none() && menu.borrow().is_none() {
                 preview.enter();
             }
             Propagation::Proceed
@@ -489,7 +510,132 @@ impl Button {
         });
 
         let preview = self.preview.clone();
-        self.button.connect_unmap(move |_| preview.leave());
+        let menu = self.menu.clone();
+        self.button.connect_unmap(move |_| {
+            preview.leave();
+            if let Some(menu) = menu.take() {
+                menu.popdown();
+            }
+        });
+    }
+
+    /// Shows a context menu on right-click with window management actions.
+    fn connect_context_menu_handler(&self, window_id: u64) {
+        let state = self.state.clone();
+        let floating = self.floating.clone();
+        let rows = self.rows.clone();
+        let app_id = self.app_id.clone();
+        let active_menu = self.menu.clone();
+
+        self.button.connect_button_press_event(move |button, event| {
+            if event.button() != gdk::BUTTON_SECONDARY {
+                return Propagation::Proceed;
+            }
+
+            let menu = gtk::Menu::new();
+            menu.style_context().add_class("niri-taskbar-menu");
+            add_base_css(&menu);
+
+            let float_label = if floating.get() {
+                "Tile window"
+            } else {
+                "Float window"
+            };
+            let float_item = gtk::MenuItem::with_label(float_label);
+            {
+                let state = state.clone();
+                float_item.connect_activate(move |_| {
+                    perform_action(
+                        &state,
+                        window_id,
+                        Action::ToggleWindowFloating {
+                            id: Some(window_id),
+                        },
+                        "toggling window floating",
+                    );
+                });
+            }
+            menu.append(&float_item);
+
+            if !floating.get() && rows.get() > 1 {
+                let expel_item = gtk::MenuItem::with_label("Expel from column");
+                let state = state.clone();
+                expel_item.connect_activate(move |_| {
+                    perform_action(
+                        &state,
+                        window_id,
+                        Action::ConsumeOrExpelWindowRight {
+                            id: Some(window_id),
+                        },
+                        "expelling window from column",
+                    );
+                });
+                menu.append(&expel_item);
+            }
+
+            if state.config().start_menu().enabled
+                && let Some(desktop_id) = app_id.as_deref().and_then(desktop_id_for_app)
+            {
+                let configured = state.config().start_menu().pinned.as_deref();
+                let pinned = Pins::load(configured).contains(&desktop_id);
+                let pin_item = gtk::MenuItem::with_label(if pinned {
+                    "Unpin from Start Menu"
+                } else {
+                    "Pin to Start Menu"
+                });
+                let state = state.clone();
+                pin_item.connect_activate(move |_| {
+                    let configured = state.config().start_menu().pinned.clone();
+                    let desktop_id = desktop_id.clone();
+                    glib::spawn_future_local(async move {
+                        match gio::spawn_blocking(move || {
+                            Pins::toggle(configured.as_deref(), &desktop_id)
+                        })
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                tracing::warn!(%e, "cannot save pinned applications");
+                            }
+                            Err(_) => {
+                                tracing::error!("error received from gio while waiting for task");
+                            }
+                        }
+                    });
+                });
+                menu.append(&pin_item);
+            }
+
+            menu.append(&gtk::SeparatorMenuItem::new());
+
+            let close_item = gtk::MenuItem::with_label("Close");
+            {
+                let state = state.clone();
+                close_item.connect_activate(move |_| {
+                    perform_action(
+                        &state,
+                        window_id,
+                        Action::CloseWindow {
+                            id: Some(window_id),
+                        },
+                        "closing window",
+                    );
+                });
+            }
+            menu.append(&close_item);
+
+            menu.show_all();
+            let weak_menu = active_menu.clone();
+            menu.connect_deactivate(move |_| {
+                weak_menu.take();
+            });
+
+            if let Some(old) = active_menu.replace(Some(menu.clone())) {
+                old.popdown();
+            }
+            menu.popup_at_widget(button, Gravity::North, Gravity::South, Some(event));
+            Propagation::Stop
+        });
     }
 
     /// Lets the button be dragged along the taskbar to move its window.
@@ -500,8 +646,11 @@ impl Button {
     /// Dragging with the primary button moves just this window, while dragging with the middle
     /// button moves its whole column.
     fn connect_drag_handlers(&self, window_id: u64) {
-        // Without this, the button only gets motion events when the pointer enters or leaves it.
-        self.button.add_events(EventMask::BUTTON_MOTION_MASK);
+        // Without this, the button only gets motion events when the pointer enters or leaves it,
+        // and won't forward scroll events up to the taskbar container.
+        self.button.add_events(
+            EventMask::BUTTON_MOTION_MASK | EventMask::SCROLL_MASK | EventMask::SMOOTH_SCROLL_MASK,
+        );
 
         let drag = self.drag.clone();
         self.button.connect_button_press_event(move |_, event| {
@@ -565,7 +714,7 @@ impl Button {
 
         let drag = self.drag.clone();
         let state = self.state.clone();
-        let finish = move |button: &gtk::Button| {
+        let finish = move |button: &gtk::Button| -> bool {
             drag.start.set(None);
             if drag.active.replace(false) {
                 let stack = drag.take_hover();
@@ -586,11 +735,15 @@ impl Button {
                 glib::idle_add_local_once(move || drag.suppress_click.set(false));
 
                 state.send_event(Event::WindowDropped(window_id));
+                true
+            } else {
+                false
             }
         };
 
         let release = finish.clone();
         let drag = self.drag.clone();
+        let state = self.state.clone();
         self.button
             .connect_button_release_event(move |button, event: &EventButton| {
                 if drag
@@ -598,7 +751,35 @@ impl Button {
                     .get()
                     .is_some_and(|(pressed, _)| pressed == event.button())
                 {
-                    release(button);
+                    let was_drag = release(button);
+                    if !was_drag
+                        && event.button() == MIDDLE
+                        && state.config().middle_click_close()
+                    {
+                        let (x, y) = event.position();
+                        let inside = x >= 0.0
+                            && y >= 0.0
+                            && x <= f64::from(button.allocated_width())
+                            && y <= f64::from(button.allocated_height());
+                        if inside {
+                            let niri = *state.niri();
+                            glib::spawn_future_local(async move {
+                                match gio::spawn_blocking(move || niri.close_window(window_id))
+                                    .await
+                                {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(e)) => {
+                                        tracing::warn!(%e, id = window_id, "error closing window");
+                                    }
+                                    Err(_) => {
+                                        tracing::error!(
+                                            "error received from gio while waiting for task"
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                    }
                 }
                 Propagation::Proceed
             });
@@ -859,4 +1040,15 @@ impl BorderExt for Border {
     fn vertical_size(&self) -> i32 {
         (self.top + self.bottom).into()
     }
+}
+
+fn perform_action(state: &State, window_id: u64, action: Action, description: &'static str) {
+    let niri = *state.niri();
+    glib::spawn_future_local(async move {
+        match gio::spawn_blocking(move || niri.perform(vec![action])).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(%e, id = window_id, "error {description}"),
+            Err(_) => tracing::error!("error received from gio while waiting for task"),
+        }
+    });
 }

@@ -99,8 +99,100 @@ fn default_pinned() -> Vec<String> {
     .collect()
 }
 
+/// A secondary action from a desktop entry's `[Desktop Action ...]` sections (a "jump list" item).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopAction {
+    pub name: String,
+    pub command: Vec<String>,
+}
+
+/// Loads the desktop actions (such as "New Private Window") defined by an application's `.desktop`
+/// file.
+pub fn actions(app: &App) -> Vec<DesktopAction> {
+    let Some(info) = DesktopAppInfo::from_filename(&app.path) else {
+        return Vec::new();
+    };
+    let ids = info.list_actions();
+    if ids.is_empty() {
+        return Vec::new();
+    }
+
+    let keyfile = glib::KeyFile::new();
+    if let Err(e) = keyfile.load_from_file(&app.path, glib::KeyFileFlags::NONE) {
+        tracing::debug!(%e, path = ?app.path, "cannot load desktop file for actions");
+        return Vec::new();
+    }
+
+    ids.into_iter()
+        .filter_map(|action_id| {
+            let group = format!("Desktop Action {action_id}");
+            let exec = keyfile.string(&group, "Exec").ok()?;
+            let command = parse_desktop_exec(&exec, &app.name, &app.path)?;
+            Some(DesktopAction {
+                name: info.action_name(&action_id).into(),
+                command,
+            })
+        })
+        .collect()
+}
+
+/// Parses a FreeDesktop `Exec` line into argv, expanding or stripping field codes for a no-file
+/// launch.
+fn parse_desktop_exec(exec: &str, app_name: &str, desktop_path: &Path) -> Option<Vec<String>> {
+    let raw = glib::shell_parse_argv(exec).ok()?;
+    let mut args = Vec::with_capacity(raw.len());
+    for arg in raw {
+        let arg = arg.to_string_lossy();
+        if matches!(
+            arg.as_ref(),
+            "%f" | "%F" | "%u" | "%U" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m" | "%i"
+        ) {
+            continue;
+        }
+
+        let mut expanded = String::with_capacity(arg.len());
+        let mut chars = arg.chars();
+        let mut had_placeholder = false;
+        while let Some(c) = chars.next() {
+            if c == '%' {
+                match chars.next() {
+                    Some('%') => expanded.push('%'),
+                    Some('c') => expanded.push_str(app_name),
+                    Some('k') => expanded.push_str(&desktop_path.to_string_lossy()),
+                    Some('f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm' | 'i') => {
+                        had_placeholder = true;
+                    }
+                    Some(other) => {
+                        expanded.push('%');
+                        expanded.push(other);
+                    }
+                    None => expanded.push('%'),
+                }
+            } else {
+                expanded.push(c);
+            }
+        }
+        if !expanded.is_empty() || !had_placeholder {
+            args.push(expanded);
+        }
+    }
+    (!args.is_empty()).then_some(args)
+}
+
 fn strip_suffix(id: &str) -> &str {
     id.strip_suffix(".desktop").unwrap_or(id)
+}
+
+/// Resolves a Wayland `app_id` to its installed desktop entry ID (without `.desktop`), if any.
+pub fn desktop_id_for_app(app_id: &str) -> Option<String> {
+    let exact = format!("{app_id}.desktop");
+    let lower = format!("{}.desktop", app_id.to_lowercase());
+    [exact.as_str(), lower.as_str()]
+        .into_iter()
+        .unique()
+        .find_map(DesktopAppInfo::new)
+        .and_then(|info| info.id())
+        .map(|id| strip_suffix(&id).to_owned())
 }
 
 fn folder(categories: &str) -> Option<&'static str> {
@@ -485,5 +577,31 @@ mod tests {
         let text = "2 code\n10 org.example.App\n";
         assert_eq!(Usage::parse(text).format(), text);
         assert_eq!(Usage::parse("nonsense\nx y\n\n").format(), "");
+    }
+
+    #[test]
+    fn desktop_exec_expands_and_strips_field_codes() {
+        let path = Path::new("/usr/share/applications/firefox.desktop");
+        assert_eq!(
+            parse_desktop_exec("firefox --private-window %u", "Firefox", path).unwrap(),
+            ["firefox", "--private-window"]
+        );
+        assert_eq!(
+            parse_desktop_exec(
+                "env FOO=1 \"/opt/My App/bin\" --name=%c --desktop=%k --pct=100%% %F",
+                "My App",
+                path
+            )
+            .unwrap(),
+            [
+                "env",
+                "FOO=1",
+                "/opt/My App/bin",
+                "--name=My App",
+                "--desktop=/usr/share/applications/firefox.desktop",
+                "--pct=100%"
+            ]
+        );
+        assert_eq!(parse_desktop_exec("%U", "Empty", path), None);
     }
 }

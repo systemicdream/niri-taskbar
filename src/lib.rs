@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry},
     sync::{Arc, LazyLock, Mutex},
 };
@@ -18,9 +19,11 @@ use tracing_subscriber::{EnvFilter, fmt::format::FmtSpan};
 use waybar_cffi::{
     Module,
     gtk::{
-        self, Orientation, gio,
-        glib::MainContext,
-        prelude::Cast,
+        self, Orientation,
+        gdk::{EventMask, ScrollDirection},
+        gio,
+        glib::{MainContext, Propagation},
+        prelude::{Cast, EventBoxExt, WidgetExtManual},
         traits::{BoxExt, ContainerExt, StyleContextExt, WidgetExt},
     },
     waybar_module,
@@ -100,16 +103,60 @@ async fn init(info: &waybar_cffi::InitInfo, state: State) -> Result<(), Error> {
     overlay.add(&container);
     overlay.show();
 
+    // An invisible EventBox captures scroll events over both buttons and column gaps.
+    let taskbar = gtk::EventBox::new();
+    taskbar.set_visible_window(false);
+    taskbar.set_above_child(false);
+    taskbar.add(&overlay);
+    if state.config().scroll_to_switch() {
+        taskbar.add_events(EventMask::SCROLL_MASK | EventMask::SMOOTH_SCROLL_MASK);
+        let scroll_acc = Cell::new(0.0_f64);
+        let scroll_state = state.clone();
+        taskbar.connect_scroll_event(move |_, event| {
+            let step = match event.direction() {
+                ScrollDirection::Up | ScrollDirection::Left => {
+                    scroll_acc.set(0.0);
+                    Some(-1)
+                }
+                ScrollDirection::Down | ScrollDirection::Right => {
+                    scroll_acc.set(0.0);
+                    Some(1)
+                }
+                ScrollDirection::Smooth => {
+                    let (dx, dy) = event.delta();
+                    let delta = if dy.abs() >= dx.abs() { dy } else { dx };
+                    let next = scroll_acc.get() + delta;
+                    if next.abs() >= 1.0 {
+                        let dir = if next > 0.0 { 1 } else { -1 };
+                        scroll_acc.set(next - f64::from(dir));
+                        Some(dir)
+                    } else {
+                        scroll_acc.set(next);
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(step) = step {
+                scroll_state.send_event(Event::CycleFocus(step));
+                Propagation::Stop
+            } else {
+                Propagation::Proceed
+            }
+        });
+    }
+    taskbar.show();
+
     let start_menu = if state.config().start_menu().enabled {
         // The start button can't go in the taskbar's own box, where everything is a column.
         let outer = gtk::Box::new(Orientation::Horizontal, 0);
         let start_menu = StartMenu::new(&state, &outer);
-        outer.add(&overlay);
+        outer.add(&taskbar);
         outer.show();
         root.add(&outer);
         start_menu
     } else {
-        root.add(&overlay);
+        root.add(&taskbar);
         None
     };
 
@@ -157,6 +204,7 @@ impl Instance {
                         .await
                 }
                 Event::WindowDropped(id) => self.process_drop(id, output_filter.clone()).await,
+                Event::CycleFocus(step) => self.cycle_focus(step, &output_filter).await,
                 Event::ToggleStartMenu => {
                     if let Some(start_menu) = &self.start_menu {
                         start_menu.toggle_if_focused().await;
@@ -476,6 +524,7 @@ impl Instance {
 
             // Update the window properties.
             button.set_rows(rows.get(&key).copied().unwrap_or(1));
+            button.set_floating(window.is_floating);
             button.set_focus(window.is_focused);
             button.set_niri_urgent(window.is_urgent);
             button.set_title(window.title.as_deref());
@@ -607,6 +656,56 @@ impl Instance {
             }
         }
     }
+
+    /// Cycles window focus across the windows shown on this bar.
+    #[tracing::instrument(level = "DEBUG", skip(self, filter))]
+    async fn cycle_focus(&self, step: i32, filter: &Arc<Mutex<output::Filter>>) {
+        if self.buttons.values().any(Button::is_dragging_or_dropped) {
+            return;
+        }
+        let Some(windows) = &self.last_snapshot else {
+            return;
+        };
+
+        let shown: Vec<(u64, bool)> = {
+            let filter = filter.lock().expect("output filter lock");
+            windows
+                .iter()
+                .filter(|window| filter.should_show(window.output().unwrap_or_default()))
+                .map(|window| (window.id, window.is_focused))
+                .collect()
+        };
+        let ids: Vec<u64> = shown.iter().map(|(id, _)| *id).collect();
+        let focused = shown
+            .iter()
+            .find(|(_, is_focused)| *is_focused)
+            .map(|(id, _)| *id);
+        let Some(next) = cycle_window(&ids, focused, step) else {
+            return;
+        };
+
+        let niri = *self.state.niri();
+        match gio::spawn_blocking(move || niri.activate_window(next)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(%e, id = next, "error cycling window focus"),
+            Err(_) => tracing::error!("error received from gio while waiting for task"),
+        }
+    }
+}
+
+/// Picks the next window ID to focus when stepping through `ids`, wrapping at the ends.
+fn cycle_window(ids: &[u64], focused: Option<u64>, step: i32) -> Option<u64> {
+    if ids.is_empty() || step == 0 {
+        return None;
+    }
+    let len = ids.len() as isize;
+    let next = match focused.and_then(|id| ids.iter().position(|&w| w == id)) {
+        Some(index) => (index as isize + step as isize).rem_euclid(len) as usize,
+        None if step > 0 => 0,
+        None => ids.len() - 1,
+    };
+    let target = ids[next];
+    (Some(target) != focused).then_some(target)
 }
 
 /// A basic map of PIDs to windows.
@@ -625,5 +724,30 @@ impl<'a> PidWindowMap<'a> {
 
     fn get(&self, pid: i64) -> Option<&'a Window> {
         self.0.get(&pid).copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cycles_windows_with_wrapping() {
+        let ids = [10, 20, 30];
+        assert_eq!(cycle_window(&ids, Some(10), 1), Some(20));
+        assert_eq!(cycle_window(&ids, Some(30), 1), Some(10));
+        assert_eq!(cycle_window(&ids, Some(10), -1), Some(30));
+        assert_eq!(cycle_window(&ids, Some(20), -1), Some(10));
+    }
+
+    #[test]
+    fn cycles_from_unfocused_and_edge_cases() {
+        let ids = [10, 20, 30];
+        assert_eq!(cycle_window(&ids, None, 1), Some(10));
+        assert_eq!(cycle_window(&ids, None, -1), Some(30));
+        assert_eq!(cycle_window(&[10], Some(10), 1), None);
+        assert_eq!(cycle_window(&[10], None, 1), Some(10));
+        assert_eq!(cycle_window(&[], None, 1), None);
+        assert_eq!(cycle_window(&ids, Some(10), 0), None);
     }
 }

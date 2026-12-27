@@ -130,8 +130,28 @@ Drag a button along the taskbar to move its window in Niri:
 - Dragging with the middle mouse button moves a whole stack at once.
 
 The dragged window is focused, since that's the window Niri's move actions apply
-to. Floating windows can't be moved this way, and windows can only be stacked with
-others on the same workspace.
+to. Floating windows can't be moved this way (their buttons have the `floating`
+class), and windows can only be stacked with others on the same workspace.
+
+### Window actions and scrolling
+
+- Right clicking a taskbar button opens a context menu (styled with the
+  `niri-taskbar-menu` class) to float or tile the window, expel it from a
+  column, pin or unpin it in the start menu, or close it.
+- Middle clicking a button (without dragging) closes its window.
+- Scrolling over the taskbar cycles focus between the windows on the bar.
+
+Middle-click closing and scroll switching are on by default, and can be disabled:
+
+```jsonc
+{
+  "cffi/niri-taskbar": {
+    // other settings
+    "middle_click_close": false,
+    "scroll_to_switch": false,
+  },
+}
+```
 
 While a button is being dragged, a copy of it follows the pointer, and the
 button itself is hidden, leaving a gap where the window will go. The copy has the
@@ -204,10 +224,13 @@ applications, followed by the ones you launch from it the most, with the rest un
 one, Enter opens it, Ctrl+Enter opens the folder that a file is in, and Escape goes
 back or closes the menu.
 
-Right click on an application, including in search results, to pin or unpin it. The
-first time that you do, the pins are saved to `~/.local/state/niri-taskbar/pinned`,
-which is then used instead of the `pinned` option. Delete the file to go back to the
-option, or reorder its lines to reorder the pins.
+Right click on an application, including in search results, to run any desktop
+actions it defines (such as opening a new private window) or to pin or unpin it.
+The first time that you pin or unpin something, the pins are saved to
+`~/.local/state/niri-taskbar/pinned`, which is then used instead of the `pinned`
+option. Delete the file to go back to the option, or reorder its lines to
+reorder the pins. Right click on a file result to open it, open its containing
+folder, or copy its path.
 
 Files are searched for by name, in your home directory by default. There's no index to
 set up: the menu looks for files whenever it's opened, and remembers their names. It
@@ -341,8 +364,8 @@ included, but can be overridden [as described below](#styling).
 
 The taskbar uses [the same Gtk styling mechanism as Waybar][style]. The top
 level taskbar element is given the class `.niri-taskbar`, and contains `button`
-elements within it. The only CSS class that is applied by default is the
-`focused` class, which is added to the button for the currently focused window.
+elements within it. Buttons receive `focused`, `urgent`, `stacked`, and
+`floating` classes as appropriate.
 
 The default styling assumes a dark background. It provides a basic hover
 effect, and highlights the focused window.

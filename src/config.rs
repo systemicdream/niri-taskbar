@@ -5,18 +5,31 @@ use regex::Regex;
 use serde::{Deserialize, Deserializer};
 
 /// The taskbar configuration.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
+#[serde(default)]
 pub struct Config {
-    #[serde(default)]
     apps: HashMap<String, Vec<AppConfig>>,
-    #[serde(default, deserialize_with = "deserialise_notifications")]
+    middle_click_close: bool,
+    #[serde(deserialize_with = "deserialise_notifications")]
     notifications: Notifications,
-    #[serde(default)]
     previews: Previews,
-    #[serde(default)]
+    scroll_to_switch: bool,
     show_all_outputs: bool,
-    #[serde(default)]
     start_menu: StartMenu,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            apps: Default::default(),
+            middle_click_close: true,
+            notifications: Default::default(),
+            previews: Default::default(),
+            scroll_to_switch: true,
+            show_all_outputs: false,
+            start_menu: Default::default(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -206,9 +219,19 @@ impl Config {
         self.notifications.use_fuzzy_matching
     }
 
+    /// Returns true if middle-clicking a taskbar button should close its window.
+    pub fn middle_click_close(&self) -> bool {
+        self.middle_click_close
+    }
+
     /// Returns true if hovering over a button should show a picture of its window.
     pub fn previews_enabled(&self) -> bool {
         self.previews.enabled
+    }
+
+    /// Returns true if scrolling over the taskbar should cycle focus between windows.
+    pub fn scroll_to_switch(&self) -> bool {
+        self.scroll_to_switch
     }
 
     pub fn show_all_outputs(&self) -> bool {

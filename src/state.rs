@@ -92,6 +92,8 @@ pub enum Event {
     OutputsChanged,
     /// The button for the window with this ID was dragged somewhere new.
     WindowDropped(u64),
+    /// Scroll wheel over the taskbar wants to cycle window focus by this step (`-1` or `+1`).
+    CycleFocus(i32),
     /// Waybar got the signal that opens or closes the start menu.
     ToggleStartMenu,
 }
