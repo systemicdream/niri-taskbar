@@ -207,6 +207,11 @@ applications, followed by the ones you launch from it the most, with the rest un
 one, Enter opens it, Ctrl+Enter opens the folder that a file is in, and Escape goes
 back or closes the menu.
 
+Right click on an application, including in search results, to pin or unpin it. The
+first time that you do, the pins are saved to `~/.local/state/niri-taskbar/pinned`,
+which is then used instead of the `pinned` option. Delete the file to go back to the
+option, or reorder its lines to reorder the pins.
+
 Files are searched for by name, in your home directory by default. There's no index to
 set up: the menu looks for files whenever it's opened, and remembers their names. It
 leaves out hidden files, and ones that are ignored by Git or an `.ignore` file.
@@ -225,7 +230,8 @@ These are all of the options:
   // An icon name, or the absolute path of an image.
   "icon": "start-here",
   "icon_size": 24,
-  // Desktop entries to pin. Default: your default browser and file manager.
+  // Desktop entries to pin, until you change them from the menu. Default: your default
+  // browser and file manager.
   "pinned": ["firefox", "org.gnome.Nautilus"],
   // Extra links for the right hand side. The icon is optional. Default: none.
   "links": [
@@ -275,7 +281,8 @@ screen.
 The start button has the `niri-taskbar-start` class, plus `open` while the menu is
 open. The menu has the `niri-taskbar-start-menu` class, with its left and right
 sides in `.programs` and `.places`. The popover next to the shut down button is
-separate, with the `niri-taskbar-power-options` class. Like previews, the menu is in
+separate, with the `niri-taskbar-power-options` class, as is the one for pinning
+applications, with the `niri-taskbar-pin-options` class. Like previews, the menu is in
 a window of its own:
 
 ```css

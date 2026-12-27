@@ -179,9 +179,11 @@
     rgba(255, 255, 255, 0.45), rgba(255, 255, 255, 0.22) 50%, rgba(255, 255, 255, 0.32));
 }
 
-/* The menu next to the shut down button. Gtk puts this beside the start menu, not inside it. */
+/* The menus next to the shut down button, and for right clicking on applications. Gtk puts these
+   beside the start menu, not inside it. */
 
-.niri-taskbar-power-options {
+.niri-taskbar-power-options,
+.niri-taskbar-pin-options {
   background: #f4f6f9;
   border-radius: 4px;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
@@ -189,7 +191,8 @@
   padding: 3px;
 }
 
-.niri-taskbar-power-options button {
+.niri-taskbar-power-options button,
+.niri-taskbar-pin-options button {
   background: transparent;
   box-shadow: none;
   color: #1a1a1a;
@@ -200,7 +203,9 @@
 }
 
 .niri-taskbar-power-options button:hover,
-.niri-taskbar-power-options button:focus {
+.niri-taskbar-power-options button:focus,
+.niri-taskbar-pin-options button:hover,
+.niri-taskbar-pin-options button:focus {
   background: linear-gradient(to bottom, #f0f7fe, #d3e7fc);
   box-shadow: inset 0 0 0 1px #a3c8ee;
 }

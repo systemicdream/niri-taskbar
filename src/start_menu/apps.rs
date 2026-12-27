@@ -83,7 +83,7 @@ pub fn load() -> Vec<App> {
 }
 
 /// Returns the IDs of the default browser and file manager.
-pub fn default_pinned() -> Vec<String> {
+fn default_pinned() -> Vec<String> {
     [
         gio::AppInfo::default_for_uri_scheme("https"),
         gio::AppInfo::default_for_type("inode/directory", false),
@@ -124,11 +124,11 @@ pub enum Row {
 }
 
 /// Lists the pinned applications, followed by the ones that are launched the most.
-pub fn home(apps: &[App], pinned: &[String], usage: &Usage) -> Vec<Row> {
-    let pinned: Vec<usize> = pinned
+pub fn home(apps: &[App], pins: &Pins, usage: &Usage) -> Vec<Row> {
+    let pinned: Vec<usize> = pins
+        .0
         .iter()
-        .filter_map(|id| apps.iter().position(|app| app.id == strip_suffix(id)))
-        .unique()
+        .filter_map(|id| apps.iter().position(|app| app.id == *id))
         .collect();
     let frequent: Vec<usize> = (0..apps.len())
         .filter(|index| !pinned.contains(index) && usage.count(&apps[*index].id) > 0)
@@ -226,11 +226,7 @@ pub struct Usage(HashMap<String, u32>);
 
 impl Usage {
     fn path() -> PathBuf {
-        std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .unwrap_or_else(|| glib::home_dir().join(".local/state"))
-            .join("niri-taskbar/launches")
+        state_path("launches")
     }
 
     /// Loads the counts, which are shared by the menus on every output.
@@ -281,6 +277,78 @@ impl Usage {
             .map(|(id, count)| format!("{count} {id}\n"))
             .collect()
     }
+}
+
+/// The IDs of the applications that are pinned, in order.
+///
+/// These come from the configuration until they're changed from the menu, and from a file after that.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Pins(Vec<String>);
+
+impl Pins {
+    /// Loads the pins, which are shared by the menus on every output.
+    pub fn load(configured: Option<&[String]>) -> Self {
+        Self::read(&state_path("pinned"), configured).unwrap_or_else(|e| {
+            tracing::warn!(%e, "cannot read pinned applications");
+            Self::configured(configured)
+        })
+    }
+
+    /// Pins an application, or unpins it if it already is, and saves the pins.
+    pub fn toggle(configured: Option<&[String]>, id: &str) -> io::Result<()> {
+        Self::toggle_in(&state_path("pinned"), configured, id)
+    }
+
+    fn toggle_in(path: &Path, configured: Option<&[String]>, id: &str) -> io::Result<()> {
+        // If the file can't be read, this doesn't replace it.
+        let mut pins = Self::read(path, configured)?;
+        if pins.contains(id) {
+            pins.0.retain(|pin| pin != id);
+        } else {
+            pins.0.push(id.to_owned());
+        }
+        let text: String = pins.0.iter().map(|id| format!("{id}\n")).collect();
+        write(path, &text)
+    }
+
+    fn read(path: &Path, configured: Option<&[String]>) -> io::Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Ok(Self::new(text.lines().map(str::trim))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::configured(configured)),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn configured(configured: Option<&[String]>) -> Self {
+        match configured {
+            Some(ids) => Self::new(ids.iter().map(String::as_str)),
+            None => Self::new(default_pinned().iter().map(String::as_str)),
+        }
+    }
+
+    fn new<'a>(ids: impl Iterator<Item = &'a str>) -> Self {
+        Self(
+            ids.map(strip_suffix)
+                .filter(|id| !id.is_empty())
+                .unique()
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.0.iter().any(|pin| pin == id)
+    }
+}
+
+/// Returns the path of a file for something to remember.
+fn state_path(name: &str) -> PathBuf {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| glib::home_dir().join(".local/state"))
+        .join("niri-taskbar")
+        .join(name)
 }
 
 fn write(path: &Path, text: &str) -> io::Result<()> {
@@ -359,7 +427,7 @@ mod tests {
     #[test]
     fn home_lists_pinned_then_frequent() {
         let apps = apps();
-        let pinned = ["firefox.desktop".to_owned(), "missing".to_owned()];
+        let pinned = Pins::new(["firefox.desktop", "missing"].into_iter());
         let usage = Usage::parse("1 barcode\n5 code\n9 firefox\n");
         let rows = home(&apps, &pinned, &usage);
         assert_eq!(names(&apps, &rows), ["Firefox", "-", "Code", "Barcode"]);
@@ -379,6 +447,32 @@ mod tests {
             names(&apps, &all(&apps, &["Internet"])),
             ["Barcode", "[Internet]", "Firefox", "[Programming]"]
         );
+    }
+
+    #[test]
+    fn pins_start_from_the_configuration() {
+        let root = std::env::temp_dir().join(format!("niri-taskbar-pins-{}", std::process::id()));
+        let path = root.join("pinned");
+        let configured = ["a.desktop".to_owned(), "b".to_owned()];
+        let configured = Some(&configured[..]);
+        let pins = || Pins::read(&path, configured).unwrap().0;
+        let toggle = |id| Pins::toggle_in(&path, configured, id).unwrap();
+
+        assert_eq!(pins(), ["a", "b"]);
+        toggle("c");
+        assert_eq!(pins(), ["a", "b", "c"]);
+        toggle("a");
+        assert_eq!(pins(), ["b", "c"]);
+        toggle("b");
+        toggle("c");
+        // Having unpinned everything isn't the same as never having changed anything.
+        assert_eq!(pins(), [""; 0]);
+
+        // A file that can't be read is left alone.
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(Pins::toggle_in(&path, configured, "a").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff]);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

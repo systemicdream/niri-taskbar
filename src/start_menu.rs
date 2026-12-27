@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use apps::{App, Row, Usage};
+use apps::{App, Pins, Row, Usage};
 use files::{File, Index, Scope};
 use layer::{Edge, LayerShell};
 use niri_ipc::Action;
@@ -90,6 +90,13 @@ struct Inner {
     /// This is a popover because, unlike a menu, it's a part of the window: dismissing a menu leaves
     /// Gtk waiting for a button release that never comes, and nothing can be clicked after that.
     power_popover: gtk::Popover,
+    /// What's shown after right clicking on an application, which is a popover for the same reason.
+    pin_popover: gtk::Popover,
+    pin_button: gtk::Button,
+    /// The ID of the application that was right clicked on.
+    pin_target: RefCell<String>,
+    /// Recognises right clicks on the list, for as long as this exists.
+    right_click: gtk::GestureMultiPress,
     /// Invisible windows that cover every output while the menu is open, so that clicking outside
     /// the menu closes it.
     catchers: RefCell<Vec<gtk::Window>>,
@@ -98,7 +105,7 @@ struct Inner {
     stale: Cell<bool>,
     monitor: gio::AppInfoMonitor,
     usage: RefCell<Usage>,
-    pinned: Vec<String>,
+    pins: RefCell<Pins>,
     view: RefCell<View>,
     /// What's in the list at the moment.
     rows: RefCell<Vec<Row>>,
@@ -206,6 +213,17 @@ impl StartMenu {
             .style_context()
             .add_class("niri-taskbar-power-options");
 
+        let pin_popover = gtk::Popover::new(Some(&list));
+        pin_popover
+            .style_context()
+            .add_class("niri-taskbar-pin-options");
+        let pin_button = gtk::Button::new();
+        pin_button.set_relief(ReliefStyle::None);
+        pin_button.show();
+        pin_popover.add(&pin_button);
+        let right_click = gtk::GestureMultiPress::new(&list);
+        right_click.set_button(gdk::BUTTON_SECONDARY);
+
         let menu = Self(Rc::new(Inner {
             state: state.clone(),
             layer,
@@ -218,12 +236,16 @@ impl StartMenu {
             all_programs,
             power_options,
             power_popover,
+            pin_popover,
+            pin_button,
+            pin_target: RefCell::default(),
+            right_click,
             catchers: RefCell::default(),
             apps: RefCell::default(),
             stale: Cell::new(true),
             monitor: gio::AppInfoMonitor::get(),
             usage: RefCell::default(),
-            pinned: config.pinned.clone().unwrap_or_else(apps::default_pinned),
+            pins: RefCell::default(),
             view: RefCell::default(),
             rows: RefCell::default(),
             scope: config.files.enabled.then(|| Scope::new(&config.files)),
@@ -313,6 +335,20 @@ impl StartMenu {
         });
 
         let weak = Rc::downgrade(inner);
+        // Waiting for the release means that it can't go missing when the popover opens.
+        inner.right_click.connect_released(move |_, _, _, y| {
+            if let Some(inner) = weak.upgrade() {
+                inner.show_pin_popover(y as i32);
+            }
+        });
+        inner
+            .pin_button
+            .connect_clicked(inner.handler(|inner| inner.toggle_pin()));
+        inner
+            .pin_popover
+            .connect_closed(inner.handler(|inner| inner.search.grab_focus_without_selecting()));
+
+        let weak = Rc::downgrade(inner);
         inner.window.connect_key_press_event(move |_, event| {
             weak.upgrade()
                 .map_or(Propagation::Proceed, |inner| inner.key_pressed(event))
@@ -381,6 +417,7 @@ impl Inner {
         // The files might have changed.
         self.thumbnails.take();
         self.usage.replace(Usage::load());
+        self.load_pins();
         self.view.replace(View::Home);
         self.search.set_text("");
         self.fill_list();
@@ -473,6 +510,7 @@ impl Inner {
 
     fn close(&self) {
         self.power_popover.hide();
+        self.pin_popover.hide();
         self.window.hide();
         for catcher in self.catchers.take() {
             // SAFETY: nothing else uses the catchers.
@@ -488,6 +526,55 @@ impl Inner {
         if self.stale.replace(false) {
             self.apps.replace(apps::load());
             // The list refers to the old applications.
+            self.fill_list();
+        }
+    }
+
+    fn load_pins(&self) {
+        let configured = self.state.config().start_menu().pinned.as_deref();
+        self.pins.replace(Pins::load(configured));
+    }
+
+    /// Offers to pin or unpin the application at this height in the list, if there is one.
+    fn show_pin_popover(&self, y: i32) {
+        let Some(row) = self.list.row_at_y(y) else {
+            return;
+        };
+        let id = match self.rows.borrow().get(row.index() as usize) {
+            Some(Row::App { index, .. }) => {
+                self.apps.borrow().get(*index).map(|app| app.id.clone())
+            }
+            _ => None,
+        };
+        let Some(id) = id else {
+            return;
+        };
+
+        self.pin_button
+            .set_label(if self.pins.borrow().contains(&id) {
+                "Unpin from Start Menu"
+            } else {
+                "Pin to Start Menu"
+            });
+        self.pin_target.replace(id);
+        self.list.select_row(Some(&row));
+        self.pin_popover.set_pointing_to(&row.allocation());
+        self.pin_popover.popup();
+    }
+
+    /// Pins or unpins the application that was right clicked on.
+    fn toggle_pin(self: &Rc<Self>) {
+        self.pin_popover.hide();
+        self.search.grab_focus_without_selecting();
+
+        let configured = self.state.config().start_menu().pinned.as_deref();
+        if let Err(e) = Pins::toggle(configured, &self.pin_target.borrow()) {
+            tracing::warn!(%e, "cannot save pinned applications");
+            return;
+        }
+        self.load_pins();
+        // Nothing else that can be listed depends on what's pinned.
+        if matches!(*self.view.borrow(), View::Home) && self.search.text().trim().is_empty() {
             self.fill_list();
         }
     }
@@ -511,7 +598,7 @@ impl Inner {
             apps::search(&apps, &self.usage.borrow(), &query)
         } else {
             match &*self.view.borrow() {
-                View::Home => apps::home(&apps, &self.pinned, &self.usage.borrow()),
+                View::Home => apps::home(&apps, &self.pins.borrow(), &self.usage.borrow()),
                 View::All(open) => apps::all(&apps, open),
             }
         };
@@ -790,8 +877,10 @@ impl Inner {
 
     fn key_pressed(self: &Rc<Self>, event: &gdk::EventKey) -> Propagation {
         match event.keyval() {
-            // The popover handles its own keys.
-            _ if self.power_popover.get_visible() => Propagation::Proceed,
+            // The popovers handle their own keys.
+            _ if self.power_popover.get_visible() || self.pin_popover.get_visible() => {
+                Propagation::Proceed
+            }
             key::Escape => {
                 let home = matches!(*self.view.borrow(), View::Home);
                 if home && self.search.text().is_empty() {
