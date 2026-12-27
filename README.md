@@ -226,11 +226,12 @@ back or closes the menu.
 
 Right click on an application, including in search results, to run any desktop
 actions it defines (such as opening a new private window) or to pin or unpin it.
-The first time that you pin or unpin something, the pins are saved to
+Drag pinned applications up or down in the start menu to reorder them, or drag a
+frequent application up into the pinned section to pin it. The first time that
+you pin, unpin, or reorder something, the pins are saved to
 `~/.local/state/niri-taskbar/pinned`, which is then used instead of the `pinned`
-option. Delete the file to go back to the option, or reorder its lines to
-reorder the pins. Right click on a file result to open it, open its containing
-folder, or copy its path.
+option. Delete the file to go back to the option. Right click on a file result to
+open it, open its containing folder, or copy its path.
 
 Files are searched for by name, in your home directory by default. There's no index to
 set up: the menu looks for files whenever it's opened, and remembers their names. It

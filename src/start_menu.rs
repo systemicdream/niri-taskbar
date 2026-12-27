@@ -98,6 +98,7 @@ struct Inner {
     window: gtk::Window,
     search: gtk::SearchEntry,
     list: gtk::ListBox,
+    list_overlay: gtk::Overlay,
     scroll: gtk::ScrolledWindow,
     all_programs: gtk::Button,
     /// The arrow next to the shut down button.
@@ -111,6 +112,11 @@ struct Inner {
     pin_box: gtk::Box,
     /// Recognises right clicks on the list, for as long as this exists.
     right_click: gtk::GestureMultiPress,
+    /// Recognises dragging pinned applications to reorder them, for as long as this exists.
+    pin_drag_gesture: gtk::GestureDrag,
+    pin_drag: RefCell<Option<PinDrag>>,
+    /// Set briefly after a pin drag ends so releasing the button doesn't also launch the app.
+    suppress_activate: Cell<bool>,
     /// Invisible windows that cover every output while the menu is open, so that clicking outside
     /// the menu closes it.
     catchers: RefCell<Vec<gtk::Window>>,
@@ -134,6 +140,42 @@ struct Inner {
     thumbnails: RefCell<HashMap<String, Option<Pixbuf>>>,
     /// Changes whenever the list does, so that results for an old search can be ignored.
     search_id: Cell<u64>,
+}
+
+/// What kind of row is being dragged in the home view.
+enum PinDragKind {
+    /// Reordering an already-pinned application within the pinned section.
+    Pinned,
+    /// Dragging a frequent application; dropping it above `separator` pins it there.
+    Frequent {
+        app_id: String,
+        separator: gtk::ListBoxRow,
+        /// Whether the dragged row is currently positioned above the separator.
+        in_pinned: bool,
+    },
+}
+
+/// State of an in-progress drag to reorder or pin an application in the home view.
+struct PinDrag {
+    kind: PinDragKind,
+    row: gtk::ListBoxRow,
+    app_index: usize,
+    start_index: usize,
+    current_index: usize,
+    /// The pinned `ListBoxRow` widgets at the start of the drag.
+    pinned_rows: Vec<gtk::ListBoxRow>,
+    /// Desired order of all rows in `list` during the drag, used by `list`'s sort function so
+    /// rows reorder in place without being removed or unrealized.
+    order: Rc<RefCell<Vec<gtk::ListBoxRow>>>,
+    /// Visible pinned application IDs at the start of the drag, in order.
+    visible_pins: Vec<String>,
+    /// Pointer y in `list` coordinates where the press began.
+    start_y: f64,
+    /// Offset from the row's top edge to where it was grabbed.
+    grab_offset_y: f64,
+    /// Floating copy of the row (inside a single-row ListBox so it matches the theme's `list row`
+    /// and `:selected` CSS rules) once the drag threshold has been crossed.
+    ghost: Option<gtk::ListBox>,
 }
 
 /// What to list when there's nothing in the search box.
@@ -194,11 +236,17 @@ impl StartMenu {
 
         let list = gtk::ListBox::new();
         list.set_activate_on_single_click(true);
+        list.add_events(gdk::EventMask::BUTTON_MOTION_MASK);
         let scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
         scroll.set_policy(PolicyType::Never, PolicyType::Automatic);
         scroll.set_size_request(LIST_SIZE.0, LIST_SIZE.1);
         scroll.add(&list);
-        programs.pack_start(&scroll, true, true, 0);
+        if let Some(viewport) = scroll.child() {
+            viewport.add_events(gdk::EventMask::BUTTON_MOTION_MASK);
+        }
+        let list_overlay = gtk::Overlay::new();
+        list_overlay.add(&scroll);
+        programs.pack_start(&list_overlay, true, true, 0);
 
         let all_programs = gtk::Button::new();
         all_programs.set_relief(ReliefStyle::None);
@@ -235,6 +283,9 @@ impl StartMenu {
         pin_popover.add(&pin_box);
         let right_click = gtk::GestureMultiPress::new(&list);
         right_click.set_button(gdk::BUTTON_SECONDARY);
+        let pin_drag_gesture = gtk::GestureDrag::new(&list);
+        pin_drag_gesture.set_button(gdk::BUTTON_PRIMARY);
+        pin_drag_gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
 
         let menu = Self(Rc::new(Inner {
             state: state.clone(),
@@ -244,6 +295,7 @@ impl StartMenu {
             window,
             search,
             list,
+            list_overlay,
             scroll,
             all_programs,
             power_options,
@@ -251,6 +303,9 @@ impl StartMenu {
             pin_popover,
             pin_box,
             right_click,
+            pin_drag_gesture,
+            pin_drag: RefCell::default(),
+            suppress_activate: Cell::default(),
             catchers: RefCell::default(),
             apps: RefCell::default(),
             stale: Cell::new(true),
@@ -336,6 +391,11 @@ impl StartMenu {
 
         let weak = Rc::downgrade(inner);
         inner.list.connect_row_activated(move |_, row| {
+            if let Some(inner) = weak.upgrade()
+                && inner.suppress_activate.get()
+            {
+                return;
+            }
             // Activating a row can replace all of the rows, which Gtk isn't ready for yet.
             let (weak, index) = (weak.clone(), row.index());
             glib::idle_add_local_once(move || {
@@ -343,6 +403,33 @@ impl StartMenu {
                     inner.activate(index);
                 }
             });
+        });
+
+        let weak = Rc::downgrade(inner);
+        inner.pin_drag_gesture.connect_drag_begin(move |_, _, y| {
+            if let Some(inner) = weak.upgrade() {
+                inner.begin_pin_drag(y);
+            }
+        });
+        let weak = Rc::downgrade(inner);
+        inner
+            .pin_drag_gesture
+            .connect_drag_update(move |gesture, offset_x, offset_y| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.update_pin_drag(gesture, offset_x, offset_y);
+                }
+            });
+        let weak = Rc::downgrade(inner);
+        inner.pin_drag_gesture.connect_drag_end(move |_, _, _| {
+            if let Some(inner) = weak.upgrade() {
+                inner.end_pin_drag();
+            }
+        });
+        let weak = Rc::downgrade(inner);
+        inner.pin_drag_gesture.connect_cancel(move |_, _| {
+            if let Some(inner) = weak.upgrade() {
+                inner.cancel_pin_drag();
+            }
         });
 
         let weak = Rc::downgrade(inner);
@@ -521,6 +608,7 @@ impl Inner {
     }
 
     fn close(&self) {
+        self.clear_pin_drag();
         self.power_popover.hide();
         self.pin_popover.hide();
         self.window.hide();
@@ -659,6 +747,305 @@ impl Inner {
         }
     }
 
+    /// Returns the IDs of the pinned applications currently shown at the top of the home view.
+    fn visible_pinned_ids(&self) -> Vec<String> {
+        if !matches!(*self.view.borrow(), View::Home) || !self.search.text().trim().is_empty() {
+            return Vec::new();
+        }
+        let apps = self.apps.borrow();
+        let pins = self.pins.borrow();
+        self.rows
+            .borrow()
+            .iter()
+            .take_while(|row| match row {
+                Row::App { index, .. } => apps
+                    .get(*index)
+                    .is_some_and(|app| pins.contains(&app.id)),
+                _ => false,
+            })
+            .filter_map(|row| match row {
+                Row::App { index, .. } => apps.get(*index).map(|app| app.id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn begin_pin_drag(&self, start_y: f64) {
+        self.clear_pin_drag();
+        if self.pin_popover.get_visible() || self.power_popover.get_visible() {
+            return;
+        }
+
+        let visible_pins = self.visible_pinned_ids();
+        if visible_pins.is_empty() {
+            return;
+        }
+
+        let Some(row) = self.list.row_at_y(start_y as i32) else {
+            return;
+        };
+        let Ok(index) = usize::try_from(row.index()) else {
+            return;
+        };
+        let Some(&Row::App {
+            index: app_index, ..
+        }) = self.rows.borrow().get(index)
+        else {
+            return;
+        };
+
+        let kind = if index < visible_pins.len() {
+            if visible_pins.len() < 2 {
+                return;
+            }
+            PinDragKind::Pinned
+        } else {
+            if !matches!(self.rows.borrow().get(visible_pins.len()), Some(Row::Separator)) {
+                return;
+            }
+            let Some(separator) = self.list.row_at_index(visible_pins.len() as i32) else {
+                return;
+            };
+            let Some(app_id) = self.apps.borrow().get(app_index).map(|app| app.id.clone()) else {
+                return;
+            };
+            PinDragKind::Frequent {
+                app_id,
+                separator,
+                in_pinned: false,
+            }
+        };
+
+        let pinned_rows: Vec<gtk::ListBoxRow> = (0..visible_pins.len())
+            .filter_map(|i| self.list.row_at_index(i as i32))
+            .collect();
+
+        let grab_offset_y = start_y - f64::from(row.allocation().y());
+        self.pin_drag.replace(Some(PinDrag {
+            kind,
+            row,
+            app_index,
+            start_index: index,
+            current_index: index,
+            pinned_rows,
+            order: Rc::default(),
+            visible_pins,
+            start_y,
+            grab_offset_y,
+            ghost: None,
+        }));
+    }
+
+    fn update_pin_drag(&self, gesture: &gtk::GestureDrag, offset_x: f64, offset_y: f64) {
+        let mut drag = self.pin_drag.borrow_mut();
+        let Some(drag) = drag.as_mut() else {
+            return;
+        };
+
+        if drag.ghost.is_none() {
+            if !self
+                .list
+                .drag_check_threshold(0, 0, offset_x as i32, offset_y as i32)
+            {
+                return;
+            }
+
+            tracing::debug!(index = drag.start_index, "start menu pin drag started");
+
+            // Claim the gesture in the capture phase so GTK's ListBox cancels its single-click
+            // activation without losing the pointer grab.
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+
+            // Reorder via a sort function instead of remove/insert: removing a ListBoxRow
+            // unrealizes its GdkWindow and breaks the active pointer grab.
+            let rows: Vec<gtk::ListBoxRow> = self
+                .list
+                .children()
+                .into_iter()
+                .filter_map(|child| child.downcast().ok())
+                .collect();
+            drag.order.replace(rows);
+            let order = drag.order.clone();
+            self.list.set_sort_func(Some(Box::new(move |a, b| {
+                let order = order.borrow();
+                let pos_a = order.iter().position(|r| r == a).unwrap_or(usize::MAX);
+                let pos_b = order.iter().position(|r| r == b).unwrap_or(usize::MAX);
+                pos_a.cmp(&pos_b) as i32
+            })));
+
+            let apps = self.apps.borrow();
+            let ghost_row = row_widget(
+                &apps,
+                &Row::App {
+                    index: drag.app_index,
+                    nested: false,
+                },
+            );
+            ghost_row.style_context().add_class("dragging");
+            ghost_row.set_size_request(drag.row.allocated_width(), drag.row.allocated_height());
+
+            // Wrap the ghost row in a single-row ListBox and select it so it automatically
+            // inherits the active theme's `list row` and `row:selected` styling.
+            let ghost = gtk::ListBox::new();
+            ghost.set_selection_mode(gtk::SelectionMode::Single);
+            ghost.add(&ghost_row);
+            ghost.select_row(Some(&ghost_row));
+            ghost.set_halign(Align::Start);
+            ghost.set_valign(Align::Start);
+            if let Some((left, _)) = drag.row.translate_coordinates(&self.list_overlay, 0, 0) {
+                ghost.set_margin_start(left.max(0));
+            }
+            self.list_overlay.add_overlay(&ghost);
+            self.list_overlay.set_overlay_pass_through(&ghost, true);
+            ghost.show_all();
+            drag.row.set_opacity(0.0);
+            drag.ghost = Some(ghost);
+        }
+
+        let pin_count = drag.visible_pins.len();
+        let row_height = drag.row.allocated_height();
+        let min_y = self
+            .list
+            .row_at_index(0)
+            .map_or(0, |first| first.allocation().y());
+        let last_index = match drag.kind {
+            PinDragKind::Pinned => pin_count as i32 - 1,
+            PinDragKind::Frequent { .. } => self.rows.borrow().len() as i32 - 1,
+        };
+        let max_y = self.list.row_at_index(last_index).map_or(min_y, |last| {
+            let alloc = last.allocation();
+            (alloc.y() + alloc.height() - row_height).max(min_y)
+        });
+
+        let row_top = ((drag.start_y + offset_y - drag.grab_offset_y).round() as i32)
+            .clamp(min_y, max_y);
+        if let Some(ghost) = &drag.ghost
+            && let Some((_, top)) = self.list.translate_coordinates(&self.list_overlay, 0, row_top)
+        {
+            ghost.set_margin_top(top.max(0));
+        }
+
+        let center_y = row_top + row_height / 2;
+        let target_index = match &mut drag.kind {
+            PinDragKind::Pinned => drag
+                .pinned_rows
+                .iter()
+                .filter(|other| *other != &drag.row)
+                .filter(|other| {
+                    let alloc = other.allocation();
+                    alloc.y() + alloc.height() / 2 < center_y
+                })
+                .count(),
+            PinDragKind::Frequent {
+                separator,
+                in_pinned,
+                ..
+            } => {
+                let sep_alloc = separator.allocation();
+                let sep_mid = sep_alloc.y() + sep_alloc.height() / 2;
+                if center_y < sep_mid {
+                    *in_pinned = true;
+                    drag.pinned_rows
+                        .iter()
+                        .filter(|other| {
+                            let alloc = other.allocation();
+                            alloc.y() + alloc.height() / 2 < center_y
+                        })
+                        .count()
+                } else {
+                    *in_pinned = false;
+                    drag.start_index
+                }
+            }
+        };
+
+        if target_index != drag.current_index {
+            {
+                let mut order = drag.order.borrow_mut();
+                if let Some(pos) = order.iter().position(|r| r == &drag.row) {
+                    let moved = order.remove(pos);
+                    let len = order.len();
+                    order.insert(target_index.min(len), moved);
+                }
+            }
+            drag.current_index = target_index;
+            self.list.invalidate_sort();
+        }
+    }
+
+    fn end_pin_drag(self: &Rc<Self>) {
+        let Some(drag) = self.pin_drag.take() else {
+            return;
+        };
+        let was_dragging = drag.ghost.is_some();
+        if let Some(ghost) = drag.ghost {
+            self.list_overlay.remove(&ghost);
+        }
+        drag.row.set_opacity(1.0);
+        self.list.set_sort_func(None);
+        if !was_dragging {
+            return;
+        }
+
+        self.suppress_activate.set(true);
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(inner) = weak.upgrade() {
+                inner.suppress_activate.set(false);
+            }
+        });
+
+        let configured = self.state.config().start_menu().pinned.as_deref();
+        match drag.kind {
+            PinDragKind::Pinned if drag.current_index != drag.start_index => {
+                let mut remaining = drag.visible_pins;
+                let dragged_id = remaining.remove(drag.start_index);
+                let before_id = remaining.get(drag.current_index).map(String::as_str);
+                if let Err(e) = Pins::pin_before(configured, &dragged_id, before_id) {
+                    tracing::warn!(%e, "cannot save pinned applications");
+                }
+                self.load_pins();
+                self.fill_list();
+                self.select(drag.current_index as i32);
+            }
+            PinDragKind::Frequent {
+                app_id,
+                in_pinned: true,
+                ..
+            } => {
+                let before_id = drag.visible_pins.get(drag.current_index).map(String::as_str);
+                if let Err(e) = Pins::pin_before(configured, &app_id, before_id) {
+                    tracing::warn!(%e, "cannot save pinned applications");
+                }
+                self.load_pins();
+                self.fill_list();
+                self.select(drag.current_index as i32);
+            }
+            _ => {}
+        }
+        self.search.grab_focus_without_selecting();
+    }
+
+    fn cancel_pin_drag(self: &Rc<Self>) {
+        let moved = self.clear_pin_drag();
+        if moved {
+            self.fill_list();
+        }
+    }
+
+    /// Cleans up any active pin drag visuals and returns whether rows had been moved.
+    fn clear_pin_drag(&self) -> bool {
+        let Some(drag) = self.pin_drag.take() else {
+            return false;
+        };
+        if let Some(ghost) = drag.ghost {
+            self.list_overlay.remove(&ghost);
+        }
+        drag.row.set_opacity(1.0);
+        self.list.set_sort_func(None);
+        drag.current_index != drag.start_index
+    }
+
     fn toggle_all_programs(self: &Rc<Self>) {
         let view = match *self.view.borrow() {
             View::Home => View::All(Vec::new()),
@@ -671,6 +1058,7 @@ impl Inner {
 
     /// Lists whatever should be listed at the moment.
     fn fill_list(self: &Rc<Self>) {
+        self.clear_pin_drag();
         let apps = self.apps.borrow();
         let query = self.search.text();
         let searching = !query.trim().is_empty();
@@ -1170,6 +1558,9 @@ fn row_widget(apps: &[App], row: &Row) -> gtk::ListBoxRow {
     let widget = gtk::ListBoxRow::new();
     // The search box keeps the keyboard focus.
     widget.set_can_focus(false);
+    // ListBoxRow has its own GdkWindow and doesn't listen for motion events by default, which
+    // GestureDrag needs to track pointer movement while a button is held.
+    widget.add_events(gdk::EventMask::BUTTON_MOTION_MASK);
 
     let contents = gtk::Box::new(Orientation::Horizontal, 8);
     let label = |text: &str| {

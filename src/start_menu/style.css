@@ -90,6 +90,10 @@
   color: #1a1a1a;
 }
 
+.niri-taskbar-start-menu row.dragging {
+  opacity: 0.92;
+}
+
 .niri-taskbar-start-menu .programs separator {
   background: #d6e5f5;
   min-height: 1px;

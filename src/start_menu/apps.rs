@@ -395,6 +395,16 @@ impl Pins {
         Self::toggle_in(&state_path("pinned"), configured, id)
     }
 
+    /// Moves a pinned application (or pins an unpinned one) to just before `before_id` (or to the
+    /// end if `None`), and saves the pins if they changed.
+    pub fn pin_before(
+        configured: Option<&[String]>,
+        id: &str,
+        before_id: Option<&str>,
+    ) -> io::Result<bool> {
+        Self::pin_before_in(&state_path("pinned"), configured, id, before_id)
+    }
+
     fn toggle_in(path: &Path, configured: Option<&[String]>, id: &str) -> io::Result<()> {
         // If the file can't be read, this doesn't replace it.
         let mut pins = Self::read(path, configured)?;
@@ -403,7 +413,52 @@ impl Pins {
         } else {
             pins.0.push(id.to_owned());
         }
-        let text: String = pins.0.iter().map(|id| format!("{id}\n")).collect();
+        pins.save(path)
+    }
+
+    fn pin_before_in(
+        path: &Path,
+        configured: Option<&[String]>,
+        id: &str,
+        before_id: Option<&str>,
+    ) -> io::Result<bool> {
+        let mut pins = Self::read(path, configured)?;
+        if !pins.insert_or_move_before(id, before_id) {
+            return Ok(false);
+        }
+        pins.save(path)?;
+        Ok(true)
+    }
+
+    fn insert_or_move_before(&mut self, id: &str, before_id: Option<&str>) -> bool {
+        let id = strip_suffix(id);
+        if id.is_empty() {
+            return false;
+        }
+        let before_id = before_id.map(strip_suffix);
+        if before_id == Some(id) {
+            return false;
+        }
+
+        let old_index = self.0.iter().position(|pin| pin == id);
+        let moved = match old_index {
+            Some(index) => self.0.remove(index),
+            None => id.to_owned(),
+        };
+        let new_index = match before_id {
+            Some(target) => self
+                .0
+                .iter()
+                .position(|pin| pin == target)
+                .unwrap_or(self.0.len()),
+            None => self.0.len(),
+        };
+        self.0.insert(new_index, moved);
+        old_index != Some(new_index)
+    }
+
+    fn save(&self, path: &Path) -> io::Result<()> {
+        let text: String = self.0.iter().map(|id| format!("{id}\n")).collect();
         write(path, &text)
     }
 
@@ -569,6 +624,47 @@ mod tests {
         std::fs::write(&path, [0xff]).unwrap();
         assert!(Pins::toggle_in(&path, configured, "a").is_err());
         assert_eq!(std::fs::read(&path).unwrap(), [0xff]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn pins_can_be_reordered_preserving_missing_entries() {
+        let root =
+            std::env::temp_dir().join(format!("niri-taskbar-pin-order-{}", std::process::id()));
+        let path = root.join("pinned");
+        let configured = [
+            "a".to_owned(),
+            "missing".to_owned(),
+            "b".to_owned(),
+            "c".to_owned(),
+        ];
+        let configured = Some(&configured[..]);
+        let pins = || Pins::read(&path, configured).unwrap().0;
+
+        // Moving to the same relative spot does nothing and doesn't write the file.
+        assert!(!Pins::pin_before_in(&path, configured, "b", Some("c")).unwrap());
+        assert!(!path.exists());
+
+        // Move "c" to the front (before "a").
+        assert!(Pins::pin_before_in(&path, configured, "c", Some("a")).unwrap());
+        assert_eq!(pins(), ["c", "a", "missing", "b"]);
+
+        // Move "c" to the end (None).
+        assert!(Pins::pin_before_in(&path, configured, "c", None).unwrap());
+        assert_eq!(pins(), ["a", "missing", "b", "c"]);
+
+        // Move "a" before "c".
+        assert!(Pins::pin_before_in(&path, configured, "a", Some("c")).unwrap());
+        assert_eq!(pins(), ["missing", "b", "a", "c"]);
+
+        // Pinning a new app inserts it at the requested slot.
+        assert!(Pins::pin_before_in(&path, configured, "new", Some("a")).unwrap());
+        assert_eq!(pins(), ["missing", "b", "new", "a", "c"]);
+
+        // Pinning a new app at the end appends it.
+        assert!(Pins::pin_before_in(&path, configured, "last", None).unwrap());
+        assert_eq!(pins(), ["missing", "b", "new", "a", "c", "last"]);
+
         std::fs::remove_dir_all(&root).unwrap();
     }
 
